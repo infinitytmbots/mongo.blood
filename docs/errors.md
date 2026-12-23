@@ -21,15 +21,36 @@ fn add_book(books: mongo.Collection, book: Book) -> str needs { mongo.Io } {
 | Error | What it means |
 |---|---|
 | `Config`, `Unsupported`, `Argument` | Something in your code or connection string needs fixing. Nothing was sent. |
-| `Network`, `Timeout` | The operation may or may not have happened. |
+| `Network`, `Timeout` | The connection failed or time ran out. If `sent` is true, the operation may have happened. |
 | `NoServer` | No suitable server answered in time. |
 | `Tls`, `Auth` | The server's certificate or the login was refused. |
 | `Server` | The server reported an error. `e.code()` gives MongoDB's number for it. |
 | `Write` | Some writes failed, or weren't confirmed as widely as you asked. `result` counts what went through. |
 | `UnknownCommit` | A transaction may have been committed. See [Transactions](transactions.html). |
 | `Bson` | A document didn't fit your type, or couldn't be written. |
+| `WriteDecode` | A `find_one_and_*` write succeeded, but the returned document didn't fit your type. Don't repeat the write. |
 | `Protocol` | The server sent something that isn't valid. |
 | `Closed` | The session or change stream has ended. |
+
+## Did it happen?
+
+A failed write may have happened all the same: the server did the work, and the connection broke before it could say so. Ask before you repeat something that must not happen twice.
+
+```rust
+fn charge(payments: mongo.Collection, order: str) -> str needs { mongo.Io } {
+    // The order is the `_id`, so a second attempt can't charge twice.
+    match (try payments.insert_one(bson.doc().with("_id", order))) {
+        .Ok(_) => "charged",
+        .Err(e) if e.is_duplicate_key() => "already charged",
+        .Err(e) if e.is_outcome_unknown() => "unclear, check the order before you try again",
+        .Err(e) => "not charged: $e",
+    }
+}
+```
+
+`is_outcome_unknown` is false only when the write certainly didn't happen, or when the error says exactly what did. Inside a transaction, only the commit counts.
+
+A write that needs several messages can stop halfway. Then the error is `Write`: `result` counts what went through, and `interrupted` says what ended it.
 
 ## Retries
 

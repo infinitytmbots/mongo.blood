@@ -18,6 +18,7 @@ mongo is a library for the [Blood](https://github.com/anomalyco/blood) programmi
 - **Transactions in a block.** They commit, undo and start over by themselves.
 - **Live updates.** Change streams report changes as they happen, and carry on after a broken connection.
 - **Fast.** It decodes BSON 2 to 3 times as fast as the official Rust driver, and is about level with it on reads and writes to a server. Measured with MongoDB's driver benchmark data on an Apple M5, with `mongodb` 3.11.0.
+- **Easy to test.** [`mongo.Fake`](#test-without-a-server) stands in for a server, so your app's tests need no MongoDB.
 - **Shares well.** One client serves many tasks from a pool of connections.
 - **Hard to leak.** Forgetting to close a client, cursor or session is a compile error.
 
@@ -39,7 +40,7 @@ Package {
         Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.0" } }
         Dep {
             name: "mongo"
-            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.2.0" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -67,7 +68,7 @@ pub fn main() fails { std.sys.IoError, mongo.Error, bson.Error } {
 
 This prints `Ada was born in 1815`.
 
-`blood pkg add github:infinitytmbots/mongo.blood@v0.1.0 --name mongo` prints the same lines to approve.
+`blood pkg add github:infinitytmbots/mongo.blood@v0.2.0 --name mongo` prints the same lines to approve.
 
 ## Examples
 
@@ -107,6 +108,22 @@ fn restock(books: mongo.Collection, isbn: str) -> bool needs { mongo.Io } fails 
 }
 ```
 
+### Read in place
+
+When you need a few fields of many large documents, `advance` and `current` read them without copying anything.
+
+```rust
+fn total_sales(orders: mongo.Collection) -> i64 needs { mongo.Io } fails { mongo.Error, bson.Error } {
+    let cursor = orders.find(bson.doc())?
+    defer cursor.close()
+    let sum: i64 = 0
+    while cursor.advance()? {
+        if cursor.current()?.get("total")? is .Some(total) { sum += total.as_i64() ?? 0 }
+    }
+    sum
+}
+```
+
 ### Tell errors apart
 
 ```rust
@@ -118,6 +135,26 @@ fn add_book(books: mongo.Collection, book: Book) -> str needs { mongo.Io } {
     }
 }
 ```
+
+Before you repeat a write that must not happen twice, ask `e.is_outcome_unknown()`. It is true when the write may have happened although it failed.
+
+### Test without a server
+
+```rust
+test "a new book is stored once" {
+    provide { std.sys.Host } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let books = fake.client().collection("shop", "books")
+        assert add_book(books, Book { isbn: "1", title: "Notes" }) == "added"
+        fake.reply("insert", .Error { code: 11000, message: "duplicate key" })
+        assert add_book(books, Book { isbn: "1", title: "Notes" }) == "already there"
+        assert fake.sent().len() == 2 && fake.sent()[0].name() == "insert"
+    }
+}
+```
+
+Your code gets a real client, with its retries, cursors and transactions. The fake only plays back what you tell it to: it doesn't store documents or run queries. [Testing](https://infinitytmbots.github.io/mongo.blood/testing.html) shows how to answer each operation.
 
 ### Transactions
 
@@ -189,7 +226,8 @@ Server version and operation restrictions still apply. Only one change stream st
 
 - Keep the default acknowledged write concern for results and transactions. Counts, returned documents, management operations and pipelines ending in `$out` or `$merge` require acknowledgement. A failed write concern returns `Error.Write` even if the server already applied the write.
 - With `w=0`, `insert_one` and `insert_many` return local IDs only. For other unacknowledged writes use `bulk_write_unacknowledged` with `w=0` outside a session. The server sends no reply, so errors such as duplicate keys are invisible.
-- Large writes validate the input before dispatch. The driver can encode documents again to bound its buffers. Keep custom encoders deterministic. A later network or server error can leave earlier batches applied.
+- When a write needs several messages and stops after some went through, `Error.Write` has their counts in `result` and the reason in `interrupted`.
+- Large writes validate the input before dispatch. The driver can encode documents again to bound its buffers. Keep custom encoders deterministic.
 
 ### Connection settings
 
@@ -265,6 +303,7 @@ The scripts bind temporary servers to loopback on ports 37198, 37211–37213 and
 | `client.database("app").collection::<User>("users")` | `client.collection("app", "users")`, with the type at each read |
 | `users.find(doc! {}).sort(..).await?` | `users.find(bson.doc(), mongo.FindOptions { sort: .. })?` |
 | `cursor.try_next().await?` | `cursor.next<User>()?` |
+| `cursor.advance().await?`, `cursor.current()` | `cursor.advance()?`, `cursor.current()?` |
 | `session.start_transaction().and_run(..).await?` | `session.with_transaction { s => .. }?` |
 | `users.watch().await?` | `users.watch([])?` |
 | `ErrorKind` | `mongo.Error` |

@@ -22,15 +22,16 @@ pub enum Error {
     Unsupported(str),
     /// An argument the server would refuse or misread, such as an update without operators.
     Argument(str),
-    /// The connection couldn't be opened, or broke. The operation may or may not have happened.
-    Network { address: str, reason: str },
-    /// Time ran out. The operation may or may not have happened.
-    Timeout { doing: str },
+    /// The connection couldn't be opened, or broke. `sent` is true if the command may have reached
+    /// the server, and so may have run.
+    Network { address: str, reason: str, sent: bool },
+    /// Time ran out. `sent` is true if the command may have reached the server, and so may have run.
+    Timeout { doing: str, sent: bool },
     /// No server that can take the operation was found in time.
     NoServer { reason: str },
     /// The commit may have succeeded. Retry commit on the same session before doing other work.
     UnknownCommit(str),
-    /// TLS refused the server, or the server refused TLS.
+    /// TLS refused the server, or the server refused TLS. Nothing was sent.
     Tls { address: str, reason: str },
     /// The server refused the login, or couldn't prove it knows the password itself.
     Auth(str),
@@ -42,6 +43,8 @@ pub enum Error {
     Write(WriteFailure),
     /// A document couldn't be read or written as BSON.
     Bson(bson.Error),
+    /// The server accepted a write, but its returned document didn't fit the requested type.
+    WriteDecode(bson.Error),
     /// The client, cursor or session was already closed, or is used in the wrong order.
     Closed(str),
 }
@@ -64,6 +67,19 @@ pub fn Error.code(e: Error) -> Option<i32>
 ```
 
 The server's code, when the server reported the error.
+
+<h2 id="error-is-outcome-unknown">Error.is_outcome_unknown</h2>
+
+```rust
+pub fn Error.is_outcome_unknown(e: Error) -> bool
+```
+
+True if a write may have happened although it failed. Check before you repeat one that must
+not happen twice.
+
+The connection broke or time ran out after the command was sent, the server was interrupted
+while it worked, the write concern wasn't met, or the returned document couldn't be decoded.
+Inside a transaction only the commit counts.
 
 <h2 id="error-has-label">Error.has_label</h2>
 
@@ -103,6 +119,9 @@ pub struct WriteFailure {
     /// What the write did before and besides the failures.
     pub result: BulkResult,
     pub labels: Vec<str> = [],
+    /// What ended a write that took several messages, after at least one of them went through.
+    /// `result` counts the ones that did.
+    pub interrupted: Option<Error> = .None,
 }
 ```
 

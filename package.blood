@@ -3,7 +3,7 @@
 /// `.Fs` is for reading trusted certificates and, for `mongodb+srv://`, `/etc/resolv.conf`.
 Package {
     name: "mongo"
-    version: "0.1.0"
+    version: "0.2.0"
     toolchain: "0.0.19"
     caps: [.Clock, .Fs, .Net, .Random]
     test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler]

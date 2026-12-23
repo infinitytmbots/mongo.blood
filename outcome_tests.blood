@@ -1,0 +1,43 @@
+/// Which failures leave it open whether a write happened.
+namespace mongo.tests
+
+priv fn server_says(code: i32, labels: Vec<str>) -> mongo.Error { .Server(mongo.ServerError { code, name: "", message: "no", labels: labels.clone() }) }
+
+priv fn failed_write(concern: Option<mongo.ServerError>, interrupted: Option<mongo.Error>) -> mongo.Error {
+    .Write(mongo.WriteFailure { errors: [], concern: concern.clone(), result: mongo.BulkResult { inserted: 3 }, interrupted: interrupted.clone() })
+}
+
+test "an outcome is unknown only when the command may have reached the server" {
+    assert mongo.Error.Network { address: "a", reason: "r", sent: true }.is_outcome_unknown()
+    assert !mongo.Error.Network { address: "a", reason: "r", sent: false }.is_outcome_unknown()
+    assert mongo.Error.Timeout { doing: "d", sent: true }.is_outcome_unknown()
+    assert !mongo.Error.Timeout { doing: "d", sent: false }.is_outcome_unknown()
+    assert mongo.Error.UnknownCommit("lost").is_outcome_unknown()
+    assert mongo.Error.Protocol("garbage").is_outcome_unknown()
+    for e in [mongo.Error.Argument("a"), .Config("c"), .NoServer { reason: "r" }, .Auth("a"), .Closed("c")] { assert !e.is_outcome_unknown() }
+}
+
+test "a server that refused a write leaves no doubt, but one that was interrupted does" {
+    assert !server_says(13, []).is_outcome_unknown() && !server_says(11000, []).is_outcome_unknown()
+    assert server_says(50, []).is_outcome_unknown() && server_says(11600, []).is_outcome_unknown()
+    assert server_says(1, ["RetryableWriteError"]).is_outcome_unknown()
+}
+
+test "a failed write knows what it did, unless it wasn't confirmed or its end is unknown" {
+    assert !failed_write(.None, .None).is_outcome_unknown()
+    assert failed_write(.Some(mongo.ServerError { code: 64, name: "", message: "waiting" }), .None).is_outcome_unknown()
+    let refused = failed_write(.None, .Some(server_says(13, ["Label"])))
+    assert !refused.is_outcome_unknown() && refused.code() == .Some(13) && refused.has_label("Label")
+    let lost = failed_write(.None, .Some(mongo.Error.Network { address: "a:1", reason: "gone", sent: true }))
+    assert lost.is_outcome_unknown()
+    assert "$lost" == "MongoDB write error: stopped early: a:1: gone"
+}
+
+namespace mongo
+
+test "an error after the command left always leaves the outcome open" {
+    let tls = after_sending(.Tls { address: "a:1", reason: "bad record" })
+    assert tls.is_outcome_unknown() && "$tls" == "a:1: TLS failed: bad record"
+    assert after_sending(.Timeout { doing: "waiting", sent: false }).is_outcome_unknown()
+    assert !Error.Tls { address: "a:1", reason: "wrong name" }.is_outcome_unknown()
+}

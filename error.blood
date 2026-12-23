@@ -10,15 +10,16 @@ pub enum Error {
     Unsupported(str),
     /// An argument the server would refuse or misread, such as an update without operators.
     Argument(str),
-    /// The connection couldn't be opened, or broke. The operation may or may not have happened.
-    Network { address: str, reason: str },
-    /// Time ran out. The operation may or may not have happened.
-    Timeout { doing: str },
+    /// The connection couldn't be opened, or broke. `sent` is true if the command may have reached
+    /// the server, and so may have run.
+    Network { address: str, reason: str, sent: bool },
+    /// Time ran out. `sent` is true if the command may have reached the server, and so may have run.
+    Timeout { doing: str, sent: bool },
     /// No server that can take the operation was found in time.
     NoServer { reason: str },
     /// The commit may have succeeded. Retry commit on the same session before doing other work.
     UnknownCommit(str),
-    /// TLS refused the server, or the server refused TLS.
+    /// TLS refused the server, or the server refused TLS. Nothing was sent.
     Tls { address: str, reason: str },
     /// The server refused the login, or couldn't prove it knows the password itself.
     Auth(str),
@@ -30,6 +31,8 @@ pub enum Error {
     Write(WriteFailure),
     /// A document couldn't be read or written as BSON.
     Bson(bson.Error),
+    /// The server accepted a write, but its returned document didn't fit the requested type.
+    WriteDecode(bson.Error),
     /// The client, cursor or session was already closed, or is used in the wrong order.
     Closed(str),
 }
@@ -57,6 +60,9 @@ pub struct WriteFailure {
     /// What the write did before and besides the failures.
     pub result: BulkResult,
     pub labels: Vec<str> = [],
+    /// What ended a write that took several messages, after at least one of them went through.
+    /// `result` counts the ones that did.
+    pub interrupted: Option<Error> = .None,
 }
 
 /// One document or statement that failed.
@@ -110,9 +116,46 @@ pub fn Error.code(e: Error) -> Option<i32> {
         .Server(s) => .Some(s.code),
         .Write(w) => {
             if !w.errors.is_empty() { return .Some(w.errors[0].code) }
-            if w.concern is .Some(c) { .Some(c.code) } else { .None }
+            if w.concern is .Some(c) { return .Some(c.code) }
+            if w.interrupted is .Some(inner) { inner.code() } else { .None }
         },
         _ => .None,
+    }
+}
+
+/// True if a write may have happened although it failed. Check before you repeat one that must
+/// not happen twice.
+///
+/// The connection broke or time ran out after the command was sent, the server was interrupted
+/// while it worked, the write concern wasn't met, or the returned document couldn't be decoded.
+/// Inside a transaction only the commit counts.
+pub fn Error.is_outcome_unknown(e: Error) -> bool {
+    match e {
+        .Network { sent, .. } | .Timeout { sent, .. } => sent,
+        .UnknownCommit(_) | .Protocol(_) | .WriteDecode(_) => true,
+        .Server(s) => was_interrupted(s.code) || s.labels.contains("RetryableWriteError") || s.labels.contains("UnknownTransactionCommitResult"),
+        .Write(w) => w.concern is .Some(_) || (if w.interrupted is .Some(inner) { inner.is_outcome_unknown() } else { false }),
+        _ => false,
+    }
+}
+
+/// Codes of a server that stopped in the middle of a command: it lost another server, ran out of
+/// time, was shutting down, or stepped down.
+priv fn was_interrupted(code: i32) -> bool {
+    match code {
+        6 | 7 | 50 | 89 | 91 | 189 | 262 | 9001 | 11600 | 11601 | 11602 => true,
+        _ => false,
+    }
+}
+
+/// Notes that the command had left when `e` happened.
+priv fn after_sending(move e: Error) -> Error {
+    match move e {
+        .Network { address, reason, .. } => .Network { address, reason, sent: true },
+        .Timeout { doing, .. } => .Timeout { doing, sent: true },
+        // `Tls` stands for a server that was refused before anything was sent.
+        .Tls { address, reason } => .Network { address, reason: "TLS failed: ${reason}", sent: true },
+        other => other,
     }
 }
 
@@ -121,7 +164,8 @@ pub fn Error.has_label(e: Error, label: str) -> bool {
     match e {
         .UnknownCommit(_) => label == "UnknownTransactionCommitResult",
         .Server(s) => s.labels.contains(label),
-        .Write(w) => w.labels.contains(label) || (if w.concern is .Some(c) { c.labels.contains(label) } else { false }),
+        .Write(w) => w.labels.contains(label) || (if w.concern is .Some(c) { c.labels.contains(label) } else { false })
+            || (if w.interrupted is .Some(inner) { inner.has_label(label) } else { false }),
         _ => false,
     }
 }
@@ -143,6 +187,11 @@ impl std.Show for WriteFailure {
             if !w.errors.is_empty() { out.push("; ") }
             out.push("write concern not met: $c")
         }
+        if w.interrupted is .Some(inner) {
+            if !w.errors.is_empty() || w.concern is .Some(_) { out.push("; ") }
+            out.push("stopped early: ")
+            std.Show.show(inner, mut out)
+        }
     }
 }
 
@@ -153,8 +202,8 @@ impl std.Show for Error {
             .Config(why) => out.push("invalid MongoDB configuration: $why"),
             .Unsupported(what) => out.push("not supported: $what"),
             .Argument(why) => out.push(why),
-            .Network { address, reason } => out.push("${address}: ${reason}"),
-            .Timeout { doing } => out.push("timed out ${doing}"),
+            .Network { address, reason, .. } => out.push("${address}: ${reason}"),
+            .Timeout { doing, .. } => out.push("timed out ${doing}"),
             .NoServer { reason } => out.push("no suitable MongoDB server: ${reason}"),
             .UnknownCommit(why) => out.push("transaction commit outcome unknown: $why"),
             .Tls { address, reason } => out.push("${address}: TLS failed: ${reason}"),
@@ -163,6 +212,7 @@ impl std.Show for Error {
             .Server(s) => out.push("MongoDB error: $s"),
             .Write(w) => out.push("MongoDB write error: $w"),
             .Bson(b) => std.Show.show(b, mut out),
+            .WriteDecode(b) => out.push("the write succeeded but its result couldn't be decoded: $b"),
             .Closed(what) => out.push(what),
         }
     }

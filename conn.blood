@@ -29,9 +29,10 @@ priv const READ_SIZE: u64 = 65_536
 /// The largest reply before the server has proved who it is. Real ones take a few kilobytes.
 priv const MAX_EARLY_REPLY: u64 = 1_048_576
 
-/// Connects to `address` and gets ready for commands.
-priv fn open_conn(address: Address, config: Config, roots: Option<tls.TrustStore>, generation: u64, deadline: u64) -> Conn
+/// Connects to `address`, or to `fake` if there is one, and gets ready for commands.
+priv fn open_conn(address: Address, config: Config, roots: Option<tls.TrustStore>, fake: Option<FakeScript>, generation: u64, deadline: u64) -> Conn
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if fake is .Some(script) { return start_conn(move open_fake_link(address, script)?, config, generation, deadline)? }
     start_conn(move open_link(address, roots, deadline)?, config, generation, deadline)?
 }
 
@@ -146,8 +147,14 @@ priv fn Conn.sasl(mut c: Conn, login: Credentials, body: bson.Document, deadline
 /// Sends a command and waits for its reply, which may report an error.
 priv fn conn_call(mut c: Conn, database: str, body: bson.Document, docs: Option<internal.wire.Sequence>, deadline: u64) -> bson.Document
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    conn_ask(mut c, database, body, docs, false, deadline)?.body
+}
+
+/// Like [[conn_call]]. With `lift`, the results of a query stay in their bytes.
+priv fn conn_ask(mut c: Conn, database: str, body: bson.Document, docs: Option<internal.wire.Sequence>, lift: bool, deadline: u64) -> internal.wire.Message
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     c.send(database, body, docs, 0, deadline)?
-    c.receive(deadline)?
+    c.receive(lift, deadline)?
 }
 
 /// Sends a command that the server must not answer.
@@ -182,19 +189,19 @@ priv fn may_compress(body: bson.Document) -> bool {
     }
 }
 
-priv fn Conn.receive(mut c: Conn, deadline: u64) -> bson.Document needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn Conn.receive(mut c: Conn, lift: bool, deadline: u64) -> internal.wire.Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     while c.rx.len() < internal.wire.HEADER_LEN { link_read(mut c.link, mut c.rx, READ_SIZE, deadline)? }
     let header = internal.wire.Header.parse(c.rx, c.most)?
     if header.response_to != c.last_id { fail .Protocol("the reply is for another request") }
     // The buffer grows with the data that arrives, not with the length the server claims.
     while c.rx.len() < header.length { link_read(mut c.link, mut c.rx, READ_SIZE, deadline)? }
-    let message = internal.wire.read_message(c.rx.view_range(0, header.length), c.compressor)?
+    let message = internal.wire.read_message(c.rx.view_range(0, header.length), c.compressor, lift)?
     if message.more_to_come { fail .Protocol("the server wants to send more than was asked for") }
     c.rx.consume(header.length)
     if c.rx.is_empty() && c.rx.cap() > KEEP_BUFFER { c.rx = std.bytes.Bytes.new() }
     c.broken = false
     c.used_ns = std.sys.Clock.now()
-    message.body
+    message
 }
 
 /// True if the connection can serve another request: nothing failed and nothing is left unread.

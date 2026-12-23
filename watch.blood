@@ -76,8 +76,8 @@ priv fn first_stage(options: WatchOptions) -> bson.Document from {} fails { Erro
 priv fn start_watch(c: Client, session: Option<view Session>, move watched: WatchQuery, options: WatchOptions) -> ChangeStream from { c, session } needs { Io } fails { Error } {
     let call = watch_call(c, session, watched, options.resume_after)?
     let name: str = if watched.collection is .Some(own) { own.clone() } else { r"$cmd.aggregate" }
-    let cursor = query(c, session, call, name, watched.settings.timeout_ms ?? c.config.timeout_ms, 0)?
-    let token = if cursor.batch.is_empty() && cursor.token is .Some(_) { cursor.token.clone() } else { options.resume_after.clone() }
+    let cursor = query(c, session, move call, name, watched.settings.timeout_ms ?? c.config.timeout_ms, 0)?
+    let token = if is_drained(cursor) && cursor.token is .Some(_) { cursor.token.clone() } else { options.resume_after.clone() }
     ChangeStream { cursor, query: watched, token, broken: false }
 }
 
@@ -106,13 +106,14 @@ pub fn ChangeStream.next<T: bson.Decode>(mut s: ChangeStream, wait_ms: u64) -> O
     let until = deadline_after(wait_ms)
     let reopened = false
     loop {
-        if !s.cursor.batch.is_empty() {
-            let last = s.cursor.batch.len() - 1
-            let .Some(.Document(token)) = s.cursor.batch[last].get_view("_id") else { fail .Argument("a change stream's pipeline must keep _id") }
+        let after = s.cursor.at
+        if step(s.cursor.batch, mut after)? is .Some((start, end)) {
+            let event = try { bson.RawDocument.new(s.cursor.batch[start..end])?.to_document()? } catch { e => fail .Protocol("bad document in the results: $e") }
+            let .Some(.Document(token)) = event.get_view("_id") else { fail .Argument("a change stream's pipeline must keep _id") }
             // Keep the event and the previous checkpoint available if typed decoding fails.
-            let item = try { bson.from_document<T>(s.cursor.batch[last])? } catch { e => fail .Bson(e) }
-            s.token = if last == 0 && s.cursor.token is .Some(_) { s.cursor.token.clone() } else { .Some(token.clone()) }
-            s.cursor.batch.truncate(last)
+            let item = try { bson.from_document<T>(event)? } catch { e => fail .Bson(e) }
+            s.cursor.at = after
+            s.token = if is_drained(s.cursor) && s.cursor.token is .Some(_) { s.cursor.token.clone() } else { .Some(token.clone()) }
             return .Some(item)
         }
         if s.broken {
@@ -128,7 +129,7 @@ pub fn ChangeStream.next<T: bson.Decode>(mut s: ChangeStream, wait_ms: u64) -> O
             if !s.broken || reopened { fail e.clone() }
             continue
         }
-        if s.cursor.batch.is_empty() {
+        if is_drained(s.cursor) {
             if s.cursor.token is .Some(token) { s.token = .Some(token.clone()) }
             if std.sys.Clock.now() >= until { return .None }
         }
@@ -137,14 +138,15 @@ pub fn ChangeStream.next<T: bson.Decode>(mut s: ChangeStream, wait_ms: u64) -> O
 
 priv fn ChangeStream.reopen(mut s: ChangeStream) needs { Io } fails { Error } {
     let call = watch_call(s.cursor.client, s.cursor.session, s.query, s.token)?
-    let Opened { own, from: server, first } = open(s.cursor.client, s.cursor.session, call)?
+    let Opened { own, from: server, first } = open(s.cursor.client, s.cursor.session, move call)?
     return_session(s.cursor.client, s.cursor.own)
     s.cursor.own = own
     s.cursor.from = server
     s.cursor.id = first.id
-    s.cursor.batch = first.documents
+    s.cursor.batch = first.bytes
+    s.cursor.at = BATCH_START
     s.cursor.token = first.token
-    if s.cursor.batch.is_empty() && s.cursor.token is .Some(_) { s.token = s.cursor.token.clone() }
+    if is_drained(s.cursor) && s.cursor.token is .Some(_) { s.token = s.cursor.token.clone() }
     s.broken = false
 }
 

@@ -12,6 +12,8 @@ priv const TLS_CHUNK: u64 = 16_384
 priv enum Channel {
     Plain { fd: std.os.Fd },
     Tls { stream: tls.io.Stream },
+    /// No network at all: a [[Fake]] answers.
+    Fake { line: FakeLine },
 }
 
 /// An open, non-blocking connection.
@@ -39,11 +41,11 @@ priv fn deadline_after(ms: u64) -> u64 needs { std.sys.Clock } {
 priv fn time_left(deadline: u64, doing: str) -> Option<u64> needs { std.sys.Clock } fails { Error } {
     if deadline == NO_DEADLINE { return .None }
     let now = std.sys.Clock.now()
-    if now >= deadline { fail .Timeout { doing: doing.clone() } }
+    if now >= deadline { fail .Timeout { doing: doing.clone(), sent: false } }
     .Some(deadline - now)
 }
 
-priv fn network(address: Address, reason: str) -> Error { .Network { address: "$address", reason: reason.clone() } }
+priv fn network(address: Address, reason: str) -> Error { .Network { address: "$address", reason: reason.clone(), sent: false } }
 
 priv fn io_error(address: Address, e: std.sys.IoError) -> Error { network(address, std.text.show(e)) }
 
@@ -229,6 +231,14 @@ priv fn link_write(mut l: Link, data: [u8], deadline: u64) needs { std.sys.Net, 
 /// Sends what the socket takes right now.
 priv fn Link.push(mut l: Link, data: [u8]) -> Moved needs { std.sys.Net } fails { Error } {
     match move l.channel {
+        .Fake { line } => {
+            let heard = try fake_hear(mut line, data)
+            l.channel = .Fake { line }
+            match move heard {
+                .Ok(_) => .Bytes(data.len()),
+                .Err(e) => fail e,
+            }
+        },
         .Plain { fd } => {
             let nothing: [u8; 0] = []
             let sent: Result<Moved, std.sys.IoError> = if data.is_empty() { .Ok(.Bytes(0)) } else {
@@ -285,6 +295,11 @@ priv fn link_read(mut l: Link, mut out: std.bytes.Bytes, most: u64, deadline: u6
 /// Reads what has already arrived.
 priv fn Link.pull(mut l: Link, mut out: std.bytes.Bytes, most: u64) -> Moved needs { std.sys.Net } fails { Error } {
     match move l.channel {
+        .Fake { line } => {
+            let said = fake_say(mut line, mut out)
+            l.channel = .Fake { line }
+            said
+        },
         .Plain { fd } => {
             let got: Result<Moved, std.sys.IoError> = try {
                 let n = std.sys.Net.recv_upto(fd, mut out, most)?
@@ -314,11 +329,28 @@ priv fn Link.pull(mut l: Link, mut out: std.bytes.Bytes, most: u64) -> Moved nee
 priv fn Link.wait(mut l: Link, ready: std.sys.InterestFlag, deadline: u64, doing: str) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
     let want = std.sys.Interest.of(ready)
     match l.channel {
+        .Fake { line } => {
+            // It answers after its pause, or never.
+            let left = time_left(deadline, doing)?
+            if line.answer.is_empty() { fail .Timeout { doing: doing.clone(), sent: false } }
+            std.sys.Clock.sleep(std.time.nanos(std.num.min(line.pause_ns, left ?? NO_DEADLINE)))
+            l.fake_waited()
+        },
         .Plain { fd } => wait_for(l.address, fd.borrow(), mut l.poll, mut l.events, want, deadline, doing)?,
         .Tls { stream } => {
             let both = if stream.wants_write() { want.with(.Writable) } else { want }
             wait_for(l.address, stream.borrow_fd(), mut l.poll, mut l.events, both, deadline, doing)?
         },
+    }
+}
+
+priv fn Link.fake_waited(mut l: Link) {
+    match move l.channel {
+        .Fake { line } => {
+            line.pause_ns = 0
+            l.channel = .Fake { line }
+        },
+        other => l.channel = move other,
     }
 }
 
@@ -332,6 +364,7 @@ priv fn close_link(move l: Link) needs { std.sys.Net, std.sys.Poll } {
     let Link { channel, poll, .. } = move l
     close_poll(mut poll)
     match move channel {
+        .Fake { line } => fake_hang_up(move line),
         .Plain { fd } => std.sys.Net.close_quiet(move fd),
         .Tls { stream } => { let _ = stream.shutdown_write().close() },
     }

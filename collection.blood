@@ -167,7 +167,7 @@ priv fn find_cursor(c: Collection, filter: bson.Document, options: FindOptions, 
     if !single && options.batch_size > 0 { body.insert("batchSize", options.batch_size) }
     add_more(mut body, options.more, .Find)?
     if single { body.insert("singleBatch", true) }
-    query(c.client, c.session, read_call(c, move body)?, c.name, c.timeout_ms(), options.batch_size)?
+    query(c.client, c.session, move read_call(c, move body)?, c.name, c.timeout_ms(), options.batch_size)?
 }
 
 /// The first document that matches, as a `T`.
@@ -217,7 +217,7 @@ pub fn Collection.aggregate(c: Collection, pipeline: Vec<bson.Document>, options
             c.confirm(mut call.body)
         }
     }
-    query(c.client, c.session, call, c.name, c.timeout_ms(), options.batch_size)?
+    query(c.client, c.session, move call, c.name, c.timeout_ms(), options.batch_size)?
 }
 
 // Writing
@@ -266,10 +266,24 @@ priv fn Collection.write_single(c: Collection, kind: WriteKind, move s: Statemen
     out.finish()?
 }
 
+/// `reload` encodes a statement again whose bytes weren't kept. When something other than a failed
+/// statement ends the write, what earlier batches did is reported along with it.
 priv fn Collection.write_batches(
     c: Collection, kind: WriteKind, move statements: Vec<Statement>, ordered: bool, deadline: u64, mut out: internal.command.Outcome,
-    reload: |u64| -> Statement from { reload } fails E,
-) needs { Io } fails { Error, E } {
+    reload: |u64| -> Result<Statement, Error> from { reload },
+) needs { Io } fails { Error } {
+    let ended: Result<(), Error> = try { .Ok(c.send_all(kind, move statements, ordered, deadline, mut out, reload)?) } catch { e => .Err(e) }
+    // Inside a transaction nothing has happened yet, and the error decides if it can start over.
+    if move ended is .Err(e) {
+        if in_transaction(c.session) { fail e }
+        fail if out.unanswered { after_sending(move e) } else { out.cut_short(move e) }
+    }
+}
+
+priv fn Collection.send_all(
+    c: Collection, kind: WriteKind, move statements: Vec<Statement>, ordered: bool, deadline: u64, mut out: internal.command.Outcome,
+    reload: |u64| -> Result<Statement, Error> from { reload },
+) needs { Io } fails { Error } {
     let limits = server_limits(c.client)
     let sizes = [s.size for s in statements]
     let from: u64 = 0
@@ -279,7 +293,12 @@ priv fn Collection.write_batches(
         let docs: Vec<Vec<u8>> = Vec.with_capacity(end - from)
         for i in from..end {
             let bytes = std.mem.take(mut statements[i].bytes)
-            if bytes.is_empty() { bytes = reload(statements[i].position)?.bytes }
+            if bytes.is_empty() {
+                match move reload(statements[i].position) {
+                    .Ok(again) => bytes = again.bytes,
+                    .Err(e) => fail e,
+                }
+            }
             if bytes.len() != sizes[i] { fail .Argument("document size changed between encodings") }
             docs.push(bytes)
         }
@@ -300,7 +319,10 @@ priv fn Collection.send_batch(
         .Delete => ("delete", "deletes"),
     }
     let reply = c.write(bson.doc().with(name, c.name).with("ordered", ordered), .Some(internal.wire.Sequence { name: field, docs }), retry, deadline)?
-    if c.quiet() { return }
+    if c.quiet() {
+        out.unanswered = true
+        return
+    }
     match kind {
         .Insert => out.add_insert(reply, positions)?,
         .Update => out.add_update(reply, positions)?,
@@ -395,9 +417,11 @@ pub fn Collection.insert_many<T: bson.Encode>(c: Collection, documents: [T]) -> 
     }
     let out = internal.command.Outcome.new()
     c.write_batches(.Insert, move statements, true, deadline, mut out) { i =>
-        let d = as_document(documents[i])?
-        if !d.contains("_id") { d = prepend_id(move d, ids[i]) }
-        statement(d, i, false)?
+        try {
+            let d = as_document(documents[i])?
+            if !d.contains("_id") { d = prepend_id(move d, ids[i]) }
+            .Ok(statement(d, i, false)?)
+        } catch { e => .Err(e) }
     }?
     let _ = out.finish()?
     ids
@@ -495,7 +519,7 @@ priv fn Collection.bulk(c: Collection, writes: Vec<Write>, options: BulkOptions)
     let out = internal.command.Outcome.new()
     for (kind, statements) in move groups {
         if options.ordered && out.has_errors() { break }
-        c.write_batches(kind, move statements, options.ordered, deadline, mut out) { i => bulk_statement(c, writes[i], i)?.1 }?
+        c.write_batches(kind, move statements, options.ordered, deadline, mut out) { i => try { .Ok(bulk_statement(c, writes[i], i)?.1) } catch { e => .Err(e) } }?
     }
     out.finish()?
 }
@@ -534,7 +558,7 @@ priv fn Collection.find_and_modify<T: bson.Decode>(c: Collection, filter: bson.D
     let reply = c.write(move body, .None, true, call_deadline(c.timeout_ms()))?
     internal.command.check_concern(reply)?
     if !reply.contains("value") { fail .Protocol("findAndModify reply has no value") }
-    try { reply.get<Option<T>>("value")? } catch { e => fail .Bson(e) }
+    try { reply.get<Option<T>>("value")? } catch { e => fail .WriteDecode(e) }
 }
 
 /// Changes the first document that matches and returns it, as it was unless `return_new` is set.
@@ -593,7 +617,7 @@ pub fn Collection.list_indexes(c: Collection) -> Vec<bson.Document> from {} need
     let call = read_call(c, bson.doc().with("listIndexes", c.name).with("cursor", bson.doc()))?
     let _ = call.body.remove("readConcern")
     call.need = .Read(ReadPreference {})
-    query(c.client, c.session, call, c.name, c.timeout_ms(), 0)?.all<bson.Document>()?
+    query(c.client, c.session, move call, c.name, c.timeout_ms(), 0)?.all<bson.Document>()?
 }
 
 pub fn Collection.drop_index(c: Collection, name: str) needs { Io } fails { Error } {

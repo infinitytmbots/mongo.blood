@@ -1,0 +1,301 @@
+/// `Fake`, used the way an app's own tests would, and to reach failures a real server rarely shows.
+namespace mongo.tests
+
+@derive(Eq, bson.Model)
+struct Pet {
+    @bson.Model(rename: "_id")
+    id: i32,
+    name: str,
+}
+
+/// What an app might do: rename a pet, unless its name is taken.
+priv fn rename(client: mongo.Client, id: i32, name: str) -> str needs { mongo.Io } fails { mongo.Error } {
+    let pets = client.collection("app", "pets")
+    let found: Option<Pet> = pets.find_one(bson.doc().with("_id", id))?
+    let .Some(pet) = found else { return "no such pet" }
+    match (try pets.update_one(bson.doc().with("_id", id), bson.doc().with(r"$set", bson.doc().with("name", name)))) {
+        .Ok(_) => "${pet.name} is now ${name}",
+        .Err(e) if e.is_duplicate_key() => "${name} is taken",
+        .Err(e) => fail e,
+    }
+}
+
+priv fn updated(n: i32) -> mongo.FakeReply { .Document(bson.doc().with("n", n).with("nModified", n)) }
+
+test "a fake server answers as told, and remembers what it was asked" {
+    provide { std.sys.Host } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        fake.reply("find", .Documents([bson.doc().with("_id", 7i32).with("name", "Rex")]))
+        fake.reply("update", updated(1))
+        assert rename(fake.client(), 7, "Max")? == "Rex is now Max"
+        let sent = fake.sent()
+        assert [s.name() for s in sent] == ["find", "update"]
+        assert sent[0].database == "app" && sent[0].command.get<bson.Document>("filter")? == bson.doc().with("_id", 7i32)
+        assert sent[1].command.to_json() == r#"{"update":"pets","ordered":true,"updates":[{"q":{"_id":7},"u":{"$set":{"name":"Max"}},"multi":false}]}"#
+
+        fake.reply("find", .Documents([]))
+        assert rename(fake.client(), 8, "Max")? == "no such pet"
+        fake.reply("find", .Documents([bson.doc().with("_id", 7i32).with("name", "Max")]))
+        fake.reply("update", .Error { code: 11000, message: "duplicate key" })
+        assert rename(fake.client(), 7, "Bo")? == "Bo is taken"
+        assert fake.sent().len() == 5
+    }
+}
+
+test "a fake server takes inserts, and says so when it has no answer" {
+    provide { std.sys.Host } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        assert pets.insert_many([Pet { id: 1, name: "Rex" }, Pet { id: 2, name: "Bo" }])?.len() == 2
+        assert fake.sent()[0].command.get<Vec<Pet>>("documents")?[1] == Pet { id: 2, name: "Bo" }
+        let missing = failure_of(try pets.delete_one(bson.doc()))
+        assert "$missing".contains("no reply for `delete`")
+        pets.options.write_concern = .Some(mongo.WriteConcern { w: .Some(.Nodes(0)) })
+        pets.insert_one(Pet { id: 3, name: "Cy" })?
+        assert fake.sent().len() == 3
+    }
+}
+
+test "replies wait for their own command, and are used in order" {
+    provide { std.sys.Host } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        fake.reply("count", .Document(bson.doc().with("n", 5i32)))
+        fake.reply("find", .Documents([bson.doc().with("_id", 1i32)]))
+        fake.reply("find", .Documents([]))
+        assert pets.find(bson.doc())?.all<bson.Document>()?.len() == 1
+        assert pets.find(bson.doc())?.all<bson.Document>()?.is_empty()
+        assert pets.estimated_document_count()? == 5
+    }
+}
+
+test "a cursor can be read in place" {
+    provide { std.sys.Host } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let orders = fake.client().collection("app", "orders")
+        fake.reply("find", .Documents([bson.doc().with("note", "x".repeat(500)).with("total", 3i32), bson.doc().with("total", 4i64), bson.doc()]))
+        let cursor = orders.find(bson.doc())?
+        defer cursor.close()
+        assert (try cursor.current()) is .Err(.Closed(_))
+        let (sum, n): (i64, u64) = (0, 0)
+        while cursor.advance()? {
+            n += 1
+            if cursor.current()?.get("total")? is .Some(total) { sum += total.as_i64() ?? 0 }
+        }
+        assert sum == 7 && n == 3
+        assert !cursor.advance()? && (try cursor.current()) is .Err(.Closed(_))
+    }
+}
+
+test "a cursor walks from batch to batch, and mixes both ways of reading" {
+    provide { std.sys.Host } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        let first = bson.doc().with("id", 9i64).with("firstBatch", bson.array([bson.doc().with("_id", 1i32), bson.doc().with("_id", 2i32)]))
+        fake.reply("find", .Document(bson.doc().with("cursor", first)))
+        fake.reply("getMore", .Documents([bson.doc().with("_id", 3i32)]))
+        let cursor = pets.find(bson.doc())?
+        defer cursor.close()
+        assert cursor.advance()? && cursor.current()?.get("_id")?.is_some()
+        assert cursor.next<bson.Document>()?.is_some()
+        assert (cursor.next<bson.Document>()? ?? bson.doc()).get<i32>("_id")? == 3
+        assert cursor.next<bson.Document>()? is .None
+        assert fake.sent()[1].command.get<i64>("getMore")? == 9
+    }
+}
+
+test "a cursor requires the right batch for each command" {
+    provide { std.sys.Host } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        let items = bson.array([bson.doc()])
+        let first = bson.doc().with("id", 9i64).with("firstBatch", items)
+        let next = bson.doc().with("id", 0i64).with("nextBatch", items)
+        for invalid in [next.clone(), next.with("firstBatch", items)] {
+            fake.reply("find", .Document(bson.doc().with("cursor", invalid)))
+            assert (try pets.find_one<bson.Document>(bson.doc())) is .Err(.Protocol(_))
+        }
+        fake.reply("find", .Document(bson.doc().with("cursor", first)))
+        fake.reply("getMore", .Document(bson.doc().with("cursor", first)))
+        assert (try pets.find(bson.doc())?.all<bson.Document>()) is .Err(.Protocol(_))
+        fake.reply("find", .Document(bson.doc().with("cursor", first)))
+        let missing = failure_of(try pets.find(bson.doc())?.all<bson.Document>())
+        assert "$missing".contains("no reply for `getMore`")
+    }
+}
+
+priv fn hire(s: mongo.Session) -> i32 needs { mongo.Io } fails { mongo.Error } {
+    let _ = s.collection("app", "staff").insert_one(bson.doc().with("_id", 1i32))?
+    let _ = s.collection("app", "log").insert_one(bson.doc().with("_id", 1i32))?
+    7
+}
+
+test "transactions work on a fake server, retries included" {
+    provide { std.sys.Host } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let session = fake.client().start_session()?
+        defer session.close()
+        assert session.with_transaction { s => try hire(s) }? == 7
+        assert [s.name() for s in fake.sent()] == ["insert", "insert", "commitTransaction"]
+        fake.reply("insert", .Error { code: 112, message: "write conflict" })
+        assert session.with_transaction { s => try hire(s) }? == 7
+        assert [s.name() for s in fake.sent()].view_of()[3..] == ["insert", "abortTransaction", "insert", "insert", "commitTransaction"]
+        fake.reply("commitTransaction", .Error { code: 251, message: "no such transaction" })
+        assert (try { session.begin()?; hire(session)?; session.commit()? }) is .Err(.Server(_))
+    }
+}
+
+test "change streams work on a fake server" {
+    provide { std.sys.Host } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let event = bson.doc().with("_id", bson.doc().with("_data", "a1")).with("operationType", "insert")
+        fake.reply("aggregate", .Documents([event.clone()]))
+        fake.reply("getMore", .Documents([event.clone().with("operationType", "delete")]))
+        let pets = fake.client().collection("app", "pets")
+        let stream = pets.watch([])?
+        defer stream.close()
+        assert (stream.next<bson.Document>(50)? ?? bson.doc()).get<str>("operationType")? == "insert"
+        assert stream.resume_token() == .Some(bson.doc().with("_data", "a1"))
+        assert (stream.next<bson.Document>(50)? ?? bson.doc()).get<str>("operationType")? == "delete"
+        // Nothing else happens, and that takes as long as was asked for.
+        let started = std.sys.Clock.now()
+        assert stream.next<bson.Document>(60)? is .None
+        assert std.sys.Clock.now() - started >= 55_000_000
+    }
+}
+
+test "a write result that cannot be decoded is distinct from a write that never left" {
+    provide { std.sys.Host } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        let invalid = failure_of(try pets.insert_one(bson.doc().with("bad\0key", 1i32)))
+        assert invalid is .Bson(_) && !invalid.is_outcome_unknown()
+        fake.reply("findAndModify", .Document(bson.doc().with("value", bson.doc().with("_id", 1i32))))
+        let deleted = failure_of(try pets.find_one_and_delete<Pet>(bson.doc()))
+        assert deleted is .WriteDecode(e) && e.path() == "value.name" && deleted.is_outcome_unknown()
+        assert fake.sent().len() == 1
+    }
+}
+
+test "a lost connection leaves the outcome open only if the write had left" {
+    provide { std.sys.Host } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        // One loss is hidden by the second try. Two are not.
+        fake.reply("insert", .Disconnect)
+        pets.insert_one(Pet { id: 1, name: "Rex" })?
+        fake.reply("insert", .Disconnect)
+        fake.reply("insert", .Disconnect)
+        assert failure_of(try pets.insert_one(Pet { id: 2, name: "Bo" })).is_outcome_unknown()
+        // The second try is refused for a reason that doesn't say what the first one did.
+        fake.reply("insert", .Disconnect)
+        fake.reply("insert", .Error { code: 11600, message: "shutting down" })
+        assert failure_of(try pets.insert_one(Pet { id: 2, name: "Bo" })).is_outcome_unknown()
+        // Refused before the server looked at the write, so nothing is known about the first try.
+        fake.reply("insert", .Disconnect)
+        fake.reply("insert", .Error { code: 13, message: "not authorized" })
+        assert failure_of(try pets.insert_one(Pet { id: 2, name: "Bo" })).is_outcome_unknown()
+        // The server answered the second try, and it knows what the first one did.
+        fake.reply("insert", .Disconnect)
+        fake.reply("insert", .Error { code: 11000, message: "duplicate key" })
+        assert !failure_of(try pets.insert_one(Pet { id: 2, name: "Bo" })).is_outcome_unknown()
+        fake.reply("update", .Disconnect)
+        assert failure_of(try pets.update_many(bson.doc(), bson.doc().with(r"$set", bson.doc().with("a", 1i32)))).is_outcome_unknown()
+    }
+}
+
+priv fn refusal(code: i32, labels: Vec<str>) -> mongo.FakeReply {
+    .Document(bson.doc().with("ok", 0i32).with("code", code).with("errmsg", "refused").with("errorLabels", labels))
+}
+
+test "a second try that did nothing leaves the first failure standing" {
+    provide { std.sys.Host } {
+        // MongoDB 4.2 sends no labels. Newer servers say that the second try wrote nothing.
+        for second in [refusal(10107, []), refusal(91, ["RetryableWriteError", "NoWritesPerformed"])] {
+            let fake = mongo.Fake.new()?
+            defer fake.close()
+            fake.reply("insert", .Disconnect)
+            fake.reply("insert", second.clone())
+            let lost = failure_of(try fake.client().collection("app", "pets").insert_one(Pet { id: 1, name: "Rex" }))
+            assert lost is .Network { .. } && lost.is_outcome_unknown()
+        }
+    }
+}
+
+test "a failed retry keeps the first reply's counts and statement positions" {
+    provide { std.sys.Host } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        let concern = bson.doc().with("code", 91i32).with("errmsg", "shutdown")
+        let reply = bson.doc().with("n", 1i32).with("writeConcernError", concern).with("errorLabels", bson.array(["RetryableWriteError"]))
+        for second in [refusal(91, ["NoWritesPerformed"]), .Disconnect] {
+            fake.reply("insert", .Document(reply.clone()))
+            fake.reply("insert", second.clone())
+            let failed = failure_of(try pets.insert_many([bson.doc()]))
+            assert failed is .Write(w) && w.result.inserted == 1 && w.concern is .Some(_) && failed.is_outcome_unknown()
+        }
+        let upsert = bson.doc().with("index", 0i32).with("_id", 7i32)
+        fake.reply("update", .Document(reply.with("nModified", 0i32).with("upserted", bson.array([upsert]))))
+        fake.reply("update", refusal(13, []))
+        let writes: Vec<mongo.Write> = [.Insert(bson.doc()), .ReplaceOne { filter: bson.doc(), replacement: bson.doc(), upsert: true }]
+        let bulk = failure_of(try pets.bulk_write(writes))
+        assert bulk is .Write(b) && b.result.inserted == 1 && b.result.upserted.len() == 1 && b.result.upserted[0].index == 1
+        assert fake.sent().len() == 7
+    }
+}
+
+test "a read reports why its second try failed" {
+    provide { std.sys.Host } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        fake.reply("find", .Disconnect)
+        fake.reply("find", .Error { code: 13, message: "not authorized" })
+        let refused = failure_of(try fake.client().collection("app", "pets").find_one<Pet>(bson.doc()))
+        assert refused.code() == .Some(13)
+    }
+}
+
+test "a write that stops halfway says what it did" {
+    provide { std.sys.Host } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        let writes: Vec<mongo.Write> = [.Insert(bson.doc().with("_id", 1i32)), .DeleteMany { filter: bson.doc().with("old", true) }]
+        // The insert goes through, and then the server refuses the delete.
+        fake.reply("delete", .Error { code: 13, message: "not authorized" })
+        let refused = failure_of(try pets.bulk_write(writes))
+        let .Write(w) = refused.clone() else { assert false; return }
+        assert w.result.inserted == 1 && w.errors.is_empty() && refused.code() == .Some(13)
+        assert !refused.is_outcome_unknown()
+        fake.reply("delete", .Disconnect)
+        let lost = failure_of(try pets.bulk_write(writes))
+        assert lost is .Write(l) && l.result.inserted == 1 && lost.is_outcome_unknown()
+        // When the first message already fails, the error is the plain one.
+        fake.reply("insert", .Error { code: 13, message: "not authorized" })
+        assert failure_of(try pets.bulk_write(writes)) is .Server(_)
+    }
+}
+
+priv fn count_in_tasks(client: mongo.Client) -> Vec<u64> needs { mongo.Io, std.tasks.Tasks } {
+    std.tasks.par_map([1u64, 2, 3, 4, 5, 6, 7, 8].to_vec(), { _i => client.collection("app", "pets").estimated_document_count() ?? 0 })
+}
+
+test "tasks can share a fake server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        for _ in 0u64..8 { fake.reply("count", .Document(bson.doc().with("n", 3i32))) }
+        assert count_in_tasks(fake.client()) == [3, 3, 3, 3, 3, 3, 3, 3]
+    }
+}

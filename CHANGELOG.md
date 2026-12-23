@@ -2,6 +2,16 @@
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version may contain breaking changes.
 
+## 0.2.0
+
+- Added `Fake`, which stands in for a server in tests: it plays back replies, breaks connections and records commands.
+- Added `Cursor.advance` and `Cursor.current`, which read results in place.
+- Added `Error.is_outcome_unknown`, which tells if a failed write may have happened.
+- **Breaking:** `find_one_and_*` now returns `Error.WriteDecode` when a write succeeds but its result can't be decoded. `is_outcome_unknown` returns true for this error.
+- When the second try of a write did nothing, the error is now the one of the first try, as in the official drivers.
+- **Breaking:** a write that stops after some of its messages went through now fails with `Error.Write`. Its `result` counts them, and the new field `interrupted` has the reason, such as a timeout. Before, the error was the bare reason and the counts were lost.
+- **Breaking:** `Error.Network` and `Error.Timeout` have a new field, `sent`. Patterns that end in `..` keep working.
+
 ## 0.1.0
 
 First release, for Blood 0.0.19.
