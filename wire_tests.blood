@@ -1,0 +1,137 @@
+/// MongoDB messages, byte for byte.
+namespace mongo.tests
+
+priv fn hexed(bytes: [u8]) -> str { std.enc.hex_str(bytes) }
+
+priv fn unhex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text.replace(" ", "")) ?? [] }
+
+test "a message has a header, flags and one body section" {
+    let out = std.bytes.Bytes.new()
+    mongo.internal.wire.write_message(mut out, 7, 0, bson.doc().with("ping", 1i32), .None)?
+    // length 36, id 7, response 0, opcode 2013, flags 0, kind 0, then {ping: 1}
+    assert hexed(out) == "240000000700000000000000dd07000000000000000f0000001070696e67000100000000"
+}
+
+test "documents can travel in their own section" {
+    let docs: Vec<Vec<u8>> = [bson.doc().to_bytes()?, bson.doc().to_bytes()?]
+    let out = std.bytes.Bytes.new()
+    mongo.internal.wire.write_message(mut out, 1, 2, bson.doc(), .Some(mongo.internal.wire.Sequence { name: "documents", docs }))?
+    // kind 1, size 24 (itself, the name and two empty documents), "documents\0"
+    assert hexed(out.view_range(20, out.len())) == "0005000000000118000000646f63756d656e74730005000000000500000000"
+    assert std.bytes.load_u32_le(out, 0).to_u64() == out.len()
+    assert std.bytes.load_u32_le(out, 16) == 2
+}
+
+test "a reply reads back" {
+    let out = std.bytes.Bytes.new()
+    let body = bson.doc().with("ok", 1.0f64)
+    mongo.internal.wire.write_message(mut out, 9, 0, body, .None)?
+    let header = mongo.internal.wire.Header.parse(out.view_range(0, 16), 1000)?
+    assert header == mongo.internal.wire.Header { length: out.len(), request_id: 9, response_to: 0, op_code: mongo.internal.wire.OP_MSG }
+    let message = mongo.internal.wire.read_message(out)?
+    assert message.body == body && !message.more_to_come
+}
+
+test "sections of documents read back as an array in the body" {
+    let out = std.bytes.Bytes.new()
+    let docs: Vec<Vec<u8>> = [bson.doc().with("a", 1i32).to_bytes()?]
+    mongo.internal.wire.write_message(mut out, 1, 0, bson.doc().with("insert", "c"), .Some(mongo.internal.wire.Sequence { name: "documents", docs }))?
+    let body = mongo.internal.wire.read_message(out)?.body
+    assert body.to_json() == r#"{"insert":"c","documents":[{"a":1}]}"#
+}
+
+priv fn refused_message(text: str) -> bool { (try mongo.internal.wire.read_message(unhex(text))) is .Err(.Protocol(_)) }
+
+test "malformed messages are refused" {
+    let head = "00000000 00000000 dd070000 "
+    // Too short, wrong length, another opcode, unknown required flag.
+    assert refused_message("")
+    assert refused_message("15000000 ${head} 00000000 00 0500000000")
+    assert refused_message("1a000000 00000000 00000000 d4070000 00000000 00 0500000000")
+    assert refused_message("1a000000 ${head} 04000000 00 0500000000")
+    // No body, two bodies, unknown kind, body cut short.
+    assert refused_message("14000000 ${head} 00000000")
+    assert refused_message("20000000 ${head} 00000000 00 0500000000 00 0500000000")
+    assert refused_message("1a000000 ${head} 00000000 02 0500000000")
+    assert refused_message("19000000 ${head} 00000000 00 05000000")
+    assert refused_message("1a000000 ${head} 00000000 00 ff00000000")
+    // A document sequence whose size, name or contents don't add up.
+    assert refused_message("23000000 ${head} 00000000 00 0500000000 01 08000000 61626364")
+    assert refused_message("21000000 ${head} 00000000 00 0500000000 01 ff000000 6100")
+    assert refused_message("21000000 ${head} 00000000 00 0500000000 01 02000000 6100")
+    assert refused_message("26000000 ${head} 00000000 00 0500000000 01 0b000000 6100 0600000000")
+    // Optional flags may be unknown.
+    assert !refused_message("1a000000 ${head} 00000100 00 0500000000")
+}
+
+test "a checksum is checked when there is one" {
+    let message = "1e000000 00000000 00000000 dd070000 01000000 00 0500000000"
+    let good = unhex(message)
+    good.push_u32_le(std.hash.crc32c(good))
+    assert mongo.internal.wire.read_message(good)?.body.is_empty()
+    good[good.len() - 1] = good[good.len() - 1] ^ 1u8
+    assert (try mongo.internal.wire.read_message(good)) is .Err(.Protocol(_))
+}
+
+test "a header with an impossible length is refused before reading on" {
+    for text in ["0f000000", "ffffffff", "e9030000"] {
+        assert (try mongo.internal.wire.Header.parse(unhex("${text} 00000000 00000000 dd070000"), 1000)) is .Err(.Protocol(_))
+    }
+    assert mongo.internal.wire.Header.parse(unhex("e8030000 00000000 00000000 dd070000"), 1000)?.length == 1000
+}
+
+test "a reply made of endless sections is refused" {
+    let out = std.bytes.Bytes.new()
+    mongo.internal.wire.write_message(mut out, 1, 0, bson.doc(), .None)?
+    let bytes = out.into_vec()
+    for _ in 0u64..100_000 { bytes.push_bytes(unhex("01 06000000 6100")) }
+    bytes.put_u32_le(0, bytes.len().to_u32())
+    assert (try mongo.internal.wire.read_message(bytes)) is .Err(.Protocol(_))
+}
+
+test "a compressed message reads back, whoever wrote it" {
+    // `{ping: 1}` compressed by Python's zlib.
+    let foreign = unhex("2f000000 07000000 09000000 dc070000 dd070000 14000000 02 789c636000027e201628c8cc4b67600471010ffc01cf")
+    let read = mongo.internal.wire.read_message(foreign, .Some(.Zlib))?
+    assert read.body.to_json() == r#"{"ping":1}"# && read.header.response_to == 9
+    let out = std.bytes.Bytes.new()
+    let body = bson.doc().with("text", "the same words, ".repeat(5_000))
+    mongo.internal.wire.write_message(mut out, 3, 0, body, .None)?
+    for way in [mongo.Compressor.Snappy, .Zlib, .Zstd] {
+        let packed = mongo.internal.wire.compress(out, way, 6)?
+        assert packed.len() < out.len() / 10
+        assert mongo.internal.wire.Header.parse(packed, 1_000_000)?.request_id == 3
+        assert mongo.internal.wire.read_message(packed, .Some(way))?.body == body
+    }
+}
+
+test "compressed messages that lie are refused" {
+    let head = "07000000 09000000 dc070000 "
+    let data = "789c636000027e201628c8cc4b67600471010ffc01cf"
+    let good = "2f000000 ${head} dd070000 14000000 02 ${data}"
+    // Nobody asked for compression, or for this kind.
+    assert (try mongo.internal.wire.read_message(unhex(good))) is .Err(.Protocol(_))
+    assert (try mongo.internal.wire.read_message(unhex(good), .Some(.Zstd))) is .Err(.Protocol(_))
+    for text in [
+        // The size is too small, too large, or beyond any message. The message inside is another kind.
+        "2f000000 ${head} dd070000 13000000 02 ${data}", "2f000000 ${head} dd070000 15000000 02 ${data}",
+        "2f000000 ${head} dd070000 ffffffff 02 ${data}", "2f000000 ${head} dd070000 00093d00 02 ${data}",
+        "2f000000 ${head} dc070000 14000000 02 ${data}",
+        // Damaged data, and no data at all.
+        "2f000000 ${head} dd070000 14000000 02 789c636000027e201628c8cc4b67600471010ffc01ce", "19000000 ${head} dd070000 14000000 02", "10000000 ${head}",
+    ] { assert (try mongo.internal.wire.read_message(unhex(text), .Some(.Zlib))) is .Err(.Protocol(_)) }
+}
+
+test "a small message can't unpack into a huge one" {
+    let zeros: Vec<u8> = Vec.filled(60_000_000, 0u8)
+    for (id, data) in [(1u8, snappy.compress(zeros)?), (2, std.compress.deflate.deflate_zlib(zeros)), (3, std.compress.zstd.compress(zeros))] {
+        for claimed in [1_000u32, 60_000_000] {
+            let bomb: Vec<u8> = []
+            for n in [(25 + data.len()).to_u32(), 1, 1, 2012, 2013, claimed] { bomb.push_u32_le(n) }
+            bomb.push(id)
+            bomb.push_bytes(data)
+            let way: mongo.Compressor = if id == 1 { .Snappy } else if id == 2 { .Zlib } else { .Zstd }
+            assert (try mongo.internal.wire.read_message(bomb, .Some(way))) is .Err(.Protocol(_))
+        }
+    }
+}

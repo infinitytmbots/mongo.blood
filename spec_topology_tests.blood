@@ -1,0 +1,200 @@
+/// MongoDB's official server discovery and server selection tests (set MONGODB_SPECS to run).
+namespace mongo.tests
+
+/// The JSON object as a BSON document, so tests can feed it in as a server's reply.
+priv fn as_document(v: std.json.Value) -> bson.Document from {} { bson.Document.from_json(v.encode()) ?? bson.doc() }
+
+priv fn sub(v: std.json.Value, key: str) -> std.json.Value from {} {
+    let .Some(found) = v.get_view(key) else { return .Null }
+    found.to_owned()
+}
+
+/// `(file name, whole file)` for every JSON file under a folder of the specifications.
+priv fn spec_files(root: str, folder: str) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let out: Vec<(str, std.json.Value)> = []
+    for found in std.fs_ops.walk_dir("${root}/source/${folder}")? {
+        if found.path.ends_with(".json") {
+            out.push((std.path.file_name(found.path) ?? "", std.json.Value.parse(std.sys.Fs.read_text(found.path)?)?))
+        }
+    }
+    out
+}
+
+priv fn kind_name(k: mongo.internal.topology.ServerKind) -> str {
+    match k {
+        .Unknown => "Unknown",
+        .Standalone => "Standalone",
+        .Mongos => "Mongos",
+        .Primary => "RSPrimary",
+        .Secondary => "RSSecondary",
+        .Arbiter => "RSArbiter",
+        .Other => "RSOther",
+        .Ghost => "RSGhost",
+    }
+}
+
+priv fn topology_name(k: mongo.internal.topology.Kind) -> str {
+    match k {
+        .Unknown => "Unknown",
+        .Single => "Single",
+        .NoPrimary => "ReplicaSetNoPrimary",
+        .WithPrimary => "ReplicaSetWithPrimary",
+        .Sharded => "Sharded",
+    }
+}
+
+priv fn apply_error(mut t: mongo.internal.topology.Topology, e: std.json.Value) fails { mongo.Error } {
+    let address = mongo.Address.parse(text_of(e, "address"))?
+    let generation = if e.get_view("generation") is .Some(g) { g.as_u64() ?? 0 } else { t.generation(address) }
+    let after_handshake = text_of(e, "when") == "afterHandshakeCompletes"
+    match text_of(e, "type") {
+        "command" => { let _ = t.on_reply_error(address, generation, as_document(sub(e, "response")), after_handshake) },
+        "timeout" => t.on_network_error(address, generation, true),
+        _ => t.on_network_error(address, generation, false),
+    }
+}
+
+priv fn check_outcome(mut t: Tally, name: str, topology: mongo.internal.topology.Topology, want: std.json.Value) {
+    check(mut t, name, "topology is ${topology_name(topology.kind())}", topology_name(topology.kind()) == text_of(want, "topologyType"))
+    check(mut t, name, "set name is ${topology.set_name()}", topology.set_name() == text_of(want, "setName"))
+    let minutes = if topology.session_minutes() is .Some(n) { "$n" } else { "null" }
+    check(mut t, name, "session minutes are ${minutes}", minutes == sub(want, "logicalSessionTimeoutMinutes").encode())
+    if want.get_view("compatible") is .Some(ok) { check(mut t, name, "compatible", (topology.incompatibility() is .None) == (ok.as_bool() ?? true)) }
+    if want.get_view("maxSetVersion") is .Some(v) { check(mut t, name, "max set version", topology.max_set_version() == v.as_i64()) }
+    let .Object { keys, .. } = sub(want, "servers") else { check(mut t, name, "no servers listed", false); return }
+    check(mut t, name, "has ${topology.servers().len()} servers", topology.servers().len() == keys.len())
+    for i in 0..keys.len() {
+        let address: str = keys[i]
+        let s = sub(sub(want, "servers"), address)
+        let found = for server in topology.servers() { if "${server.address}" == address { break Option.Some(server.clone()) } } else { .None }
+        let .Some(got) = found else { check(mut t, name, "server ${address} is gone", false); continue }
+        let type_want = text_of(s, "type")
+        check(mut t, name, "${address} is ${kind_name(got.kind)}, not ${type_want}", kind_name(got.kind) == type_want || (type_want == "PossiblePrimary" && got.kind is .Unknown))
+        check(mut t, name, "${address} is in set ${got.set_name}", got.set_name == text_of(s, "setName"))
+        if s.get_view("setVersion") is .Some(v) { check(mut t, name, "${address} set version", got.set_version == v.as_i64()) }
+        if s.get_view("electionId") is .Some(v) {
+            let id = if got.election_id is .Some(id) { id.to_hex() } else { "" }
+            check(mut t, name, "${address} election id", id == text_of(v.to_owned(), r"$oid"))
+        }
+        if s.get_view("pool") is .Some(p) { check(mut t, name, "${address} pool generation is ${got.generation}", sub(p.to_owned(), "generation").as_u64() == .Some(got.generation)) }
+        if s.get_view("minWireVersion") is .Some(v) { check(mut t, name, "${address} min wire", v.as_i64() == .Some(got.min_wire.to_i64())) }
+    }
+}
+
+priv fn check_discovery(mut t: Tally, name: str, file: std.json.Value) fails { mongo.Error } {
+    t.cases += 1
+    let config = match (try mongo.Config.from_url(text_of(file, "uri"))) {
+        .Ok(c) => c,
+        .Err(.Unsupported(what)) => { t.unsupported.push("${name}: $what"); return },
+        .Err(e) => fail e,
+    }
+    let topology = mongo.internal.topology.Topology.new(config)
+    for phase in items_of(file, "phases") {
+        for reply in items_of(phase, "responses") {
+            let (.Some(address), .Some(hello)) = (reply.at_view(0), reply.at_view(1)) else { continue }
+            let doc = as_document(hello.to_owned())
+            topology.update(mongo.internal.topology.Server.from_hello(mongo.Address.parse(address.as_str() ?? "")?, doc))
+        }
+        for e in items_of(phase, "applicationErrors") { apply_error(mut topology, e)? }
+        check_outcome(mut t, name, topology, sub(phase, "outcome"))
+    }
+}
+
+test "official server discovery tests (set MONGODB_SPECS to run)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = Tally {}
+        let root = std.sys.Env.var("MONGODB_SPECS")
+        if root is .Some(path) {
+            for folder in ["single", "rs", "sharded", "load-balanced", "errors"] {
+                for (name, file) in spec_files(path, "server-discovery-and-monitoring/tests/${folder}")? {
+                    check_discovery(mut t, "${folder}/${name}", file)?
+                }
+            }
+            report(t, "server discovery")
+        }
+        assert t.failures.is_empty()
+        assert root is .None || t.cases >= 170
+    }
+}
+
+priv fn kind_from(name: str) -> mongo.internal.topology.ServerKind {
+    match name {
+        "RSPrimary" => .Primary,
+        "RSSecondary" => .Secondary,
+        "RSArbiter" => .Arbiter,
+        "RSOther" => .Other,
+        "RSGhost" => .Ghost,
+        "Mongos" => .Mongos,
+        "Standalone" => .Standalone,
+        _ => .Unknown,
+    }
+}
+
+priv fn mode_from(name: str) -> mongo.ReadMode {
+    match std.text.lower(name) {
+        "primarypreferred" => .PrimaryPreferred,
+        "secondary" => .Secondary,
+        "secondarypreferred" => .SecondaryPreferred,
+        "nearest" => .Nearest,
+        _ => .Primary,
+    }
+}
+
+priv fn addresses(list: Vec<std.json.Value>) -> Vec<str> {
+    let out = [text_of(s, "address") for s in list]
+    out.sort()
+    out
+}
+
+priv fn check_selection(mut t: Tally, name: str, file: std.json.Value) fails { mongo.Error } {
+    let description = sub(file, "topology_description")
+    t.cases += 1
+    let kind: mongo.internal.topology.Kind = match text_of(description, "type") {
+        "Single" => .Single,
+        "ReplicaSetNoPrimary" => .NoPrimary,
+        "ReplicaSetWithPrimary" => .WithPrimary,
+        "Sharded" => .Sharded,
+        "LoadBalanced" => { t.unsupported.push(name.clone()); return },
+        _ => .Unknown,
+    }
+    let servers: Vec<mongo.internal.topology.Server> = []
+    for s in items_of(description, "servers") {
+        servers.push(mongo.internal.topology.Server {
+            address: mongo.Address.parse(text_of(s, "address"))?,
+            kind: kind_from(text_of(s, "type")),
+            tags: as_document(sub(s, "tags")),
+            rtt_ns: (sub(s, "avg_rtt_ms").as_f64() ?? 0.0).to_u64() * 1_000_000,
+        })
+    }
+    let topology = mongo.internal.topology.Topology.from_parts(kind, servers)
+    let wanted = sub(file, "read_preference")
+    let need: mongo.internal.topology.Need = if text_of(file, "operation") == "write" {
+        .Write
+    } else {
+        .Read(mongo.ReadPreference { mode: mode_from(text_of(wanted, "mode")), tag_sets: [as_document(set) for set in items_of(wanted, "tag_sets")] })
+    }
+    let avoid = [mongo.Address.parse(a)? for a in addresses(items_of(file, "deprioritized_servers"))]
+    check(mut t, name, "suitable", picked(topology, topology.suitable(need, avoid)) == addresses(items_of(file, "suitable_servers")))
+    check(mut t, name, "in latency window", picked(topology, topology.select(need, 15, avoid)) == addresses(items_of(file, "in_latency_window")))
+}
+
+priv fn picked(topology: mongo.internal.topology.Topology, indexes: Vec<u64>) -> Vec<str> {
+    let out = ["${topology.servers()[i].address}" for i in indexes]
+    out.sort()
+    out
+}
+
+test "official server selection tests (set MONGODB_SPECS to run)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = Tally {}
+        let root = std.sys.Env.var("MONGODB_SPECS")
+        if root is .Some(path) {
+            for (name, file) in spec_files(path, "server-selection/tests/server_selection")? {
+                check_selection(mut t, "${text_of(sub(file, "topology_description"), "type")} ${text_of(file, "operation")} ${name}", file)?
+            }
+            report(t, "server selection")
+        }
+        assert t.failures.is_empty()
+        assert root is .None || t.cases >= 80
+    }
+}

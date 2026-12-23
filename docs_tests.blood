@@ -1,0 +1,99 @@
+/// The examples in docs/ that aren't in README.md. They need a server: see `live_tests.blood`.
+namespace mongo.readme
+
+fn count_all(client: mongo.Client, names: Vec<str>) -> Vec<Result<u64, mongo.Error>> needs { mongo.Io, std.tasks.Tasks } {
+    std.tasks.par_map(names, { name => try client.collection("blood_mongo_shop", name).count_documents(bson.doc()) })
+}
+
+fn connect_carefully(url: str) -> mongo.Client needs { mongo.Io } fails { mongo.Error } {
+    let config = mongo.Config.from_url(url)?
+    config.app_name = "checkout"
+    config.timeout_ms = 5_000
+    config.compressors = [.Zstd]
+    mongo.Client.connect_with(config)?
+}
+
+fn save_title(books: mongo.Collection, isbn: str, title: str) -> bool needs { mongo.Io } fails { mongo.Error } {
+    let change = bson.doc().with(r"$set", bson.doc().with("title", title))
+    let r = books.update_one(bson.doc().with("_id", isbn), change, mongo.UpdateOptions { upsert: true })?
+    r.upserted_id is .Some(_)
+}
+
+fn tidy(books: mongo.Collection) -> mongo.BulkResult needs { mongo.Io } fails { mongo.Error } {
+    let sold_out = bson.doc().with("stock", 0i32)
+    books.bulk_write([
+        .UpdateMany { filter: sold_out.clone(), update: bson.doc().with(r"$set", bson.doc().with("hidden", true)), upsert: false },
+        .DeleteMany { filter: bson.doc().with("retired", true) },
+    ])?
+}
+
+fn total_stock(books: mongo.Collection) -> i64 needs { mongo.Io } fails { mongo.Error, bson.Error } {
+    let group = bson.doc().with("_id", bson.Value.Null).with("total", bson.doc().with(r"$sum", r"$stock"))
+    let rows = books.aggregate([bson.doc().with(r"$group", group)])?.all<bson.Document>()?
+    if rows.is_empty() { 0 } else { rows[0].get<i64>("total")? }
+}
+
+fn prepare(books: mongo.Collection) needs { mongo.Io } fails { mongo.Error } {
+    let _ = books.create_index(bson.doc().with("title", 1i32))?
+    let _ = books.create_index(bson.doc().with("code", 1i32), mongo.IndexOptions { unique: true, partial_filter: bson.doc().with("code", bson.doc().with(r"$exists", true)) })?
+}
+
+fn find_title(books: mongo.Collection, title: str) -> Option<Book> needs { mongo.Io } fails { mongo.Error } {
+    let any_case = bson.doc().with("collation", bson.doc().with("locale", "en").with("strength", 2i32))
+    books.find_one<Book>(bson.doc().with("title", title), mongo.FindOptions { more: any_case })?
+}
+
+fn commit_surely(session: mongo.Session) needs { mongo.Io } fails { mongo.Error } {
+    let tries: u64 = 0
+    loop {
+        match (try session.commit()) {
+            .Ok(_) => break,
+            .Err(e) if tries < 5 && e.has_label("UnknownTransactionCommitResult") => tries += 1,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+fn count_new(books: mongo.Collection, wait_ms: u64) -> u64 needs { mongo.Io } fails { mongo.Error } {
+    let only_new = bson.doc().with(r"$match", bson.doc().with("operationType", "insert"))
+    let stream = books.watch([only_new], mongo.WatchOptions { full_document: true })?
+    defer stream.close()
+    let n: u64 = 0
+    while stream.next<bson.Document>(wait_ms)? is .Some(_) { n += 1 }
+    n
+}
+
+/// Runs the examples and says how it went.
+priv fn docs_tour(url: str) -> str needs { mongo.Io, std.tasks.Tasks } fails { mongo.Error, bson.Error } {
+    let client = connect_carefully(url)?
+    defer client.close()
+    let books = client.collection("blood_mongo_docs", "books")
+    books.drop()?
+    prepare(books)?
+    books.insert_many([Book { isbn: "1", title: "Notes", stock: 3 }, Book { isbn: "2", title: "Maps" }])?
+    if !save_title(books, "3", "Tides")? || save_title(books, "3", "Moons")? { return "wrong upsert" }
+    if total_stock(books)? != 3 { return "wrong total" }
+    if tidy(books)?.modified != 1 { return "not tidied" }
+    if !(find_title(books, "NOTES")? is .Some(_)) { return "title not found" }
+    let counts = count_all(client, ["nothing", "here"])
+    if counts != [.Ok(0), .Ok(0)] { return "wrong counts" }
+    if client.database("admin").run_command(bson.doc().with("hello", 1i32))?.contains("setName") {
+        if count_new(books, 50)? != 0 { return "saw old books" }
+        let session = client.start_session()?
+        defer session.close()
+        session.begin()?
+        session.collection("blood_mongo_docs", "books").delete_one(bson.doc().with("_id", "2"))?
+        commit_surely(session)?
+        if books.count_documents(bson.doc())? != 2 { return "not committed" }
+    }
+    client.database("blood_mongo_docs").drop()?
+    "fine"
+}
+
+test "live: docs examples" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let url = std.sys.Env.var("MONGO_TEST_URL")
+        let said = if url is .Some(u) { docs_tour(u)? } else { "fine" }
+        assert said == "fine"
+    }
+}

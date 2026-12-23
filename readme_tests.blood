@@ -1,0 +1,101 @@
+/// Every example in README.md. They need a server: see `live_tests.blood`.
+namespace mongo.readme
+
+@derive(bson.Model)
+struct Book {
+    @bson.Model(rename: "_id")
+    isbn: str,
+    title: str,
+    stock: i32 = 0,
+}
+
+fn low_stock(books: mongo.Collection) -> Vec<str> needs { mongo.Io } fails { mongo.Error } {
+    let filter = bson.doc().with("stock", bson.doc().with(r"$lt", 5i32))
+    let cursor = books.find(filter, mongo.FindOptions { sort: bson.doc().with("title", 1i32), limit: 100 })?
+    defer cursor.close()
+    let titles: Vec<str> = []
+    while cursor.next<Book>()? is .Some(book) { titles.push(book.title.clone()) }
+    titles
+}
+
+fn restock(books: mongo.Collection, isbn: str) -> bool needs { mongo.Io } fails { mongo.Error } {
+    let r = books.update_one(bson.doc().with("_id", isbn), bson.doc().with(r"$inc", bson.doc().with("stock", 10i32)))?
+    r.matched == 1
+}
+
+fn add_book(books: mongo.Collection, book: Book) -> str needs { mongo.Io } {
+    match (try books.insert_one(book)) {
+        .Ok(_) => "added",
+        .Err(e) if e.is_duplicate_key() => "already there",
+        .Err(e) => "failed: $e",
+    }
+}
+
+fn sell(s: mongo.Session, isbn: str) needs { mongo.Io } fails { mongo.Error } {
+    let in_stock = bson.doc().with("_id", isbn).with("stock", bson.doc().with(r"$gt", 0i32))
+    let taken = s.collection("blood_mongo_shop", "books").update_one(in_stock, bson.doc().with(r"$inc", bson.doc().with("stock", -1i32)))?
+    if taken.matched == 0 { fail .Argument("sold out") }
+    let _ = s.collection("blood_mongo_shop", "sales").insert_one(bson.doc().with("isbn", isbn))?
+}
+
+fn checkout(client: mongo.Client, isbn: str) needs { mongo.Io } fails { mongo.Error } {
+    let session = client.start_session()?
+    defer session.close()
+    session.with_transaction { s => try sell(s, isbn) }?
+}
+
+fn next_sale(client: mongo.Client, after: Option<bson.Document>) -> Option<bson.Document> needs { mongo.Io } fails { mongo.Error } {
+    let sales = client.collection("blood_mongo_shop", "sales")
+    let stream = sales.watch([], mongo.WatchOptions { resume_after: after.clone() })?
+    defer stream.close()
+    // Waits up to five seconds. An app would call this in a loop.
+    stream.next<bson.Document>(5_000)?
+}
+
+/// The position of the stream before anything is sold.
+priv fn before_sales(client: mongo.Client) -> Option<bson.Document> needs { mongo.Io } fails { mongo.Error } {
+    let sales = client.collection("blood_mongo_shop", "sales")
+    let stream = sales.watch([])?
+    defer stream.close()
+    stream.resume_token()
+}
+
+/// Runs the examples and says how it went.
+priv fn tour(url: str) -> str needs { mongo.Io } fails { mongo.Error, bson.Error } {
+    let client = mongo.Client.connect(url)?
+    defer client.close()
+    let people = client.collection("blood_mongo_test", "readme_people")
+    people.drop()?
+    people.insert_one(bson.doc().with("name", "Ada").with("born", 1815i32))?
+    let found: Option<bson.Document> = people.find_one(bson.doc().with("name", "Ada"))?
+    let ada = found ?? bson.doc()
+    if ada.get<i32>("born")? != 1815 { return "wrong person" }
+    people.drop()?
+
+    let books = client.collection("blood_mongo_test", "readme_books")
+    books.drop()?
+    if add_book(books, Book { isbn: "1", title: "Notes" }) != "added" { return "not added" }
+    if add_book(books, Book { isbn: "1", title: "Notes" }) != "already there" { return "added twice" }
+    if low_stock(books)? != ["Notes"] || books.find(bson.doc())?.all<Book>()?.len() != 1 { return "wrong stock" }
+    if !restock(books, "1")? || restock(books, "2")? || !low_stock(books)?.is_empty() { return "not restocked" }
+    books.drop()?
+
+    if !client.database("admin").run_command(bson.doc().with("hello", 1i32))?.contains("setName") { return "fine" }
+    client.collection("blood_mongo_shop", "books").insert_one(Book { isbn: "1", title: "Notes", stock: 1 })?
+    let start = before_sales(client)?
+    checkout(client, "1")?
+    if (try checkout(client, "1")) is .Ok(_) { return "sold twice" }
+    let sale = next_sale(client, start)? ?? bson.doc()
+    if (sale.get<str>("operationType") ?? "") != "insert" { return "sale not seen" }
+    let sold = client.collection("blood_mongo_shop", "sales").count_documents(bson.doc())?
+    client.database("blood_mongo_shop").drop()?
+    if sold == 1 { "fine" } else { "not sold" }
+}
+
+test "live: README examples" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("MONGO_TEST_URL")
+        let said = if url is .Some(u) { tour(u)? } else { "fine" }
+        assert said == "fine"
+    }
+}

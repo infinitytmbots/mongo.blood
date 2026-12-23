@@ -1,0 +1,129 @@
+/// Connection strings.
+namespace mongo.tests
+
+priv fn config(url: str) -> mongo.Config fails { mongo.Error } { mongo.Config.from_url(url)? }
+
+priv fn refused(url: str) -> bool { (try mongo.Config.from_url(url)) is .Err(.Config(_)) }
+
+test "a full connection string sets every part" {
+    let c = config("mongodb://ada:p%40ss%3A@db1.example.com:27018,[::1],10.0.0.1:27019/shop?replicaSet=rs0&authSource=admin&appName=till&w=2&journal=true&wTimeoutMS=500&readPreference=secondaryPreferred&readPreferenceTags=dc:ny,rack:1&readPreferenceTags=&readConcernLevel=majority&maxPoolSize=5&connectTimeoutMS=100&serverSelectionTimeoutMS=200&timeoutMS=300&retryWrites=false&authMechanism=SCRAM-SHA-256&tls=true")?
+    assert c.hosts == [
+        mongo.Address { host: "db1.example.com", port: 27018 },
+        mongo.Address { host: "::1", port: 27017 },
+        mongo.Address { host: "10.0.0.1", port: 27019 },
+    ]
+    let .Some(login) = c.credentials else { assert false; return }
+    assert login.username == "ada" && login.password == "p@ss:" && login.source == "admin"
+    assert login.mechanism == .Some(.ScramSha256)
+    assert c.database == "shop" && c.replica_set == "rs0" && c.app_name == "till" && c.tls
+    assert c.write_concern == mongo.WriteConcern { w: .Some(.Nodes(2)), journal: .Some(true), timeout_ms: 500 }
+    assert c.read_preference.mode == .SecondaryPreferred
+    assert c.read_preference.tag_sets == [bson.doc().with("dc", "ny").with("rack", "1"), bson.doc()]
+    assert c.read_concern == "majority"
+    assert (c.max_pool_size, c.connect_timeout_ms, c.server_selection_timeout_ms, c.timeout_ms) == (5, 100, 200, 300)
+    assert !c.retry_writes && c.retry_reads
+    assert c.warnings.is_empty()
+}
+
+test "a short connection string uses MongoDB's defaults" {
+    let c = config("mongodb://localhost")?
+    assert c.hosts == [mongo.Address { host: "localhost", port: 27017 }]
+    assert c.credentials is .None && c.database == "" && !c.tls && !c.direct
+    assert c.max_pool_size == 100 && c.connect_timeout_ms == 10_000 && c.server_selection_timeout_ms == 30_000
+    assert c.read_preference.mode == .Primary && c.write_concern == mongo.WriteConcern {}
+    assert c.retry_writes && c.retry_reads
+}
+
+test "the login database falls back to the path, then to admin" {
+    assert login_source("mongodb://u:p@h/app")? == "app"
+    assert login_source("mongodb://u:p@h/")? == "admin"
+    assert login_source("mongodb://u:p@h/app?authSource=other")? == "other"
+}
+
+priv fn login_source(url: str) -> str fails { mongo.Error } {
+    let .Some(login) = config(url)?.credentials else { return "none" }
+    login.source.clone()
+}
+
+test "malformed connection strings are refused" {
+    let bad: Vec<str> = [
+        "", "localhost", "http://localhost", "mongodb://", "mongodb:///db", "mongodb://h:0", "mongodb://h:65536", "mongodb://h:port", "mongodb://h:",
+        "mongodb://h,", "mongodb://,h", "mongodb://[::1", "mongodb://::1", "mongodb://u:p:q@h", "mongodb://u@p@h", "mongodb://%@h", "mongodb://u%zz@h", "mongodb://@h", "mongodb://:p@h",
+        "mongodb://u:p/w@h", "mongodb://u:123/w@h", "mongodb://h/a b", "mongodb://h/a$$b", "mongodb://h?w", "mongodb://h?=1",
+        "mongodb://a,b/?directConnection=true", "mongodb://h/?tls=true&ssl=false", "mongodb://h/?w=-1", "mongodb://h/?w=0&journal=true", "mongodb://h/?readPreference=primary&readPreferenceTags=dc:ny",
+        "mongodb://h/?authMechanism=SCRAM-SHA-256",
+    ]
+    for url in bad {
+        assert refused(url)
+    }
+}
+
+test "options that would change what is safe are refused, not ignored" {
+    let bad: Vec<str> = [
+        "mongodb://h/?tls=true&tlsInsecure=true", "mongodb://h/?tls=true&tlsAllowInvalidCertificates=true", "mongodb://h/?tls=true&tlsAllowInvalidHostnames=true",
+        "mongodb://h/?tls=true&tlsCertificateKeyFile=/k.pem", "mongodb://u@h/?authMechanism=MONGODB-X509", "mongodb://u:p@h/?authMechanism=PLAIN",
+        "mongodb://h/?loadBalanced=true", "mongodb://h/?proxyHost=p", "mongodb://%2Ftmp%2Fmongodb-27017.sock", "mongodb://h/?maxStalenessSeconds=120&readPreference=secondary",
+    ]
+    for url in bad { assert (try mongo.Config.from_url(url)) is .Err(.Unsupported(_)) }
+}
+
+test "unknown and invalid options are skipped with a warning" {
+    let c = config("mongodb://h/?mystery=1&maxPoolSize=lots&retryReads=yes&compressors=lz4&MAXPOOLSIZE=7")?
+    assert c.warnings.len() == 5
+    assert c.max_pool_size == 7 && c.retry_reads
+    assert !std.text.join(c.warnings, "").contains("lots")
+}
+
+test "compression is off unless it is asked for" {
+    assert config("mongodb://h/")?.compressors.is_empty()
+    let c = config("mongodb://h/?compressors=zstd,lz4,snappy&zlibCompressionLevel=9")?
+    assert c.compressors == [.Zstd, .Snappy] && c.zlib_level == 9 && c.warnings.len() == 1
+    assert config("mongodb://h/?zlibCompressionLevel=-1")?.zlib_level == 6
+    assert config("mongodb://h/?zlibCompressionLevel=10")?.warnings.len() == 1
+}
+
+test "certificates without TLS are a mistake, not a plain-text connection" {
+    assert refused("mongodb://h/?tls=false&tlsCAFile=/ca.pem")
+    assert config("mongodb://h/?tlsCAFile=/ca.pem")?.tls
+}
+
+test "a mistake in a TLS option fails instead of connecting in plain text" {
+    for option in ["tls=True", "tls=yes", "tls=1", "ssl=on", "tls=", "ssl=", "tlsCAFile="] {
+        assert refused("mongodb://h/?${option}")
+        assert refused("mongodb+srv://a.b.c/?${option}")
+    }
+}
+
+test "names and passwords never show up in printed configuration or errors" {
+    let c = config("mongodb://ada:hunter2@h")?
+    assert !"$c".contains("hunter2") && !"$c".contains("ada") && "$c".contains("<redacted>")
+    let e = (try mongo.Config.from_url("mongodb://ada:hunt%er2@h")).err()
+    assert e is .Some(_)
+    assert !"$e".contains("hunt") && !"$e".contains("ada")
+}
+
+test "SRV names are read but need exactly one host and no port" {
+    let c = config("mongodb+srv://cluster0.example.mongodb.net/shop?retryWrites=true")?
+    assert c.srv_name == "cluster0.example.mongodb.net" && c.hosts.is_empty() && c.tls
+    assert !config("mongodb+srv://a.b.c/?tls=false")?.tls
+    for url in ["mongodb+srv://a.b.c,d.e.f", "mongodb+srv://a.b.c:27017", "mongodb+srv://a.b.c/?directConnection=true"] { assert refused(url) }
+}
+
+test "explicit authentication errors cannot select a different mechanism" {
+    for option in ["authMechanism=", "authMechanism=SCRAM-SHA256", "authMechanism=SCRAM-SHA-256&authMechanism=SCRAM-SHA-1"] {
+        assert refused("mongodb://u:p@localhost/?${option}")
+    }
+}
+
+test "programmatic connection settings have the same bounds as URL settings" {
+    let c = config("mongodb://localhost")?
+    c.heartbeat_ms = 0
+    assert (try c.validate()) is .Err(.Config(_))
+    c.heartbeat_ms = 500
+    c.validate()?
+    c.server_selection_timeout_ms = std.u64.MAX
+    assert (try c.validate()) is .Err(.Config(_))
+    c.server_selection_timeout_ms = 1000
+    c.zlib_level = 10
+    assert (try c.validate()) is .Err(.Config(_))
+}

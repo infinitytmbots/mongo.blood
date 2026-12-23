@@ -1,0 +1,154 @@
+/// Building commands and reading replies, without a server.
+namespace mongo.tests
+
+priv fn failure(reply: bson.Document) -> str {
+    match (try mongo.internal.command.check(reply)) {
+        .Ok(_) => "ok",
+        .Err(e) => "$e",
+    }
+}
+
+test "a reply without ok: 1 is an error with the server's code and labels" {
+    assert failure(bson.doc().with("ok", 1.0f64)) == "ok"
+    let bad = bson.doc().with("ok", 0.0f64).with("code", 13i32).with("codeName", "Unauthorized").with("errmsg", "not allowed")
+        .with("errorLabels", bson.array(["TransientTransactionError"]))
+    assert failure(bad) == "MongoDB error: not allowed (code 13, Unauthorized)"
+    let e = (try mongo.internal.command.check(bad)).err() ?? mongo.Error.Closed("")
+    assert e.code() == .Some(13) && e.has_label("TransientTransactionError") && !e.is_duplicate_key()
+    assert failure(bson.doc()) == "MongoDB error: the reply has no reason (code 0)"
+}
+
+test "write replies add up, and failures keep their position in your list" {
+    let total = mongo.internal.command.Outcome.new()
+    total.add_insert(bson.doc().with("ok", 1i32).with("n", 2i32), [0u64, 1])?
+    total.add_update(
+        bson.doc().with("ok", 1i32).with("n", 3i32).with("nModified", 1i32).with("upserted", bson.array([bson.doc().with("index", 1i32).with("_id", 9i32)])),
+        [5u64, 7],
+    )?
+    total.add_delete(bson.doc().with("ok", 1i32).with("n", 4i64), [8u64])?
+    let r = total.finish()?
+    assert (r.inserted, r.matched, r.modified, r.deleted) == (2, 2, 1, 4)
+    assert r.upserted == [mongo.Upserted { index: 7, id: .Int32(9) }]
+
+    let failed = mongo.internal.command.Outcome.new()
+    failed.add_insert(
+        bson.doc().with("ok", 1i32).with("n", 1i32).with("writeErrors", bson.array([
+            bson.doc().with("index", 1i32).with("code", 11000i32).with("errmsg", "dup").with("keyPattern", bson.doc().with("_id", 1i32)),
+        ])),
+        [3u64, 4],
+    )?
+    assert failed.has_errors()
+    let e = (try failed.finish()).err() ?? mongo.Error.Closed("")
+    assert e.is_duplicate_key() && e.code() == .Some(11000)
+    let .Write(w) = e else { assert false; return }
+    assert w.errors.len() == 1 && w.errors[0].index == 4 && w.result.inserted == 1
+    assert w.errors[0].details.get<bson.Document>("keyPattern")?.contains("_id")
+    assert "$w" == "1 of the writes failed; #4: dup (code 11000)"
+}
+
+test "a write concern that isn't met is an error, though the write happened" {
+    let out = mongo.internal.command.Outcome.new()
+    out.add_insert(bson.doc().with("ok", 1i32).with("n", 1i32).with("writeConcernError", bson.doc().with("code", 64i32).with("errmsg", "waiting for replication timed out")), [0u64])?
+    assert !out.has_errors()
+    let e = (try out.finish()).err() ?? mongo.Error.Closed("")
+    let .Write(w) = e else { assert false; return }
+    assert w.result.inserted == 1 && w.errors.is_empty()
+    assert "$e" == "MongoDB write error: write concern not met: waiting for replication timed out (code 64)"
+}
+
+test "batches respect both the count and the size limit" {
+    let sizes: Vec<u64> = [10, 10, 10, 50, 10]
+    assert mongo.internal.command.batch_end(sizes, 0, 100, 1000) == 5
+    assert mongo.internal.command.batch_end(sizes, 0, 2, 1000) == 2
+    assert mongo.internal.command.batch_end(sizes, 0, 100, 35) == 3
+    assert mongo.internal.command.batch_end(sizes, 3, 100, 35) == 4
+    assert mongo.internal.command.batch_end(sizes, 4, 100, 35) == 5
+}
+
+test "read preference and concerns become the documents the server expects" {
+    let p = mongo.ReadPreference { mode: .SecondaryPreferred, tag_sets: [bson.doc().with("dc", "ny"), bson.doc()] }
+    assert mongo.internal.command.read_preference(p).to_json() == r#"{"mode":"secondaryPreferred","tags":[{"dc":"ny"},{}]}"#
+    assert mongo.internal.command.write_concern(mongo.WriteConcern {}).is_empty()
+    assert mongo.internal.command.write_concern(mongo.WriteConcern { w: .Some(.Majority), journal: .Some(true), timeout_ms: 5 }).to_json() == r#"{"w":"majority","j":true,"wtimeout":5}"#
+    assert mongo.internal.command.write_concern(mongo.WriteConcern { w: .Some(.Nodes(2)) }).to_json() == r#"{"w":2}"#
+    assert mongo.internal.command.write_concern(mongo.WriteConcern { w: .Some(.Tag("dc")) }).to_json() == r#"{"w":"dc"}"#
+}
+
+test "updates and replacements can't be mixed up" {
+    assert (try mongo.internal.command.check_update(bson.value(bson.doc().with(r"$set", bson.doc())))) is .Ok(_)
+    assert (try mongo.internal.command.check_update(bson.array([bson.doc().with(r"$set", bson.doc())]))) is .Ok(_)
+    for bad in [bson.value(bson.doc()), bson.value(bson.doc().with("a", 1i32)), bson.value(5i32)] {
+        assert (try mongo.internal.command.check_update(bad)) is .Err(.Argument(_))
+    }
+    assert (try mongo.internal.command.check_replacement(bson.doc().with("a", 1i32))) is .Ok(_)
+    assert (try mongo.internal.command.check_replacement(bson.doc())) is .Ok(_)
+    assert (try mongo.internal.command.check_replacement(bson.doc().with(r"$set", bson.doc()))) is .Err(.Argument(_))
+}
+
+test "database and collection names are checked before they reach the server" {
+    assert (try mongo.internal.command.check_names("app", "users.archive")) is .Ok(_)
+    for (db, coll) in [("", "c"), ("a.b", "c"), ("a b", "c"), ("a$$b", "c"), ("a/b", "c"), ("a\0", "c"), ("a", ""), ("a", "c\0d"), ("a", ".c"), ("a", "c.")] {
+        assert (try mongo.internal.command.check_names(db, coll)) is .Err(.Argument(_))
+    }
+}
+
+test "index names follow MongoDB's own" {
+    assert mongo.internal.command.index_name(bson.doc().with("email", 1i32).with("at", -1i32).with("bio", "text")) == "email_1_at_-1_bio_text"
+}
+
+namespace mongo
+
+test "extra options cannot change command scope or session state" {
+    for target in [ExtraFor.Find, .Aggregate, .Update, .Modify, .Index, .Create, .Watch] {
+        for key in ["filter", "q", "u", "multi", "find", "findAndModify", "query", "remove", "key", "create", "lsid", "writeConcern", "txnNumber", r"$db"] {
+            let body = bson.doc()
+            assert (try add_more(mut body, bson.doc().with(key, true), target)) is .Err(.Argument(_))
+        }
+    }
+    let body = bson.doc().with("filter", bson.doc())
+    assert (try add_more(mut body, bson.doc().with("pipeline", bson.array([bson.doc()])), .Aggregate)) is .Err(.Argument(_))
+    let extras = bson.doc().with("hint", "by_id")
+    extras.push("hint", "other")
+    assert (try add_more(mut body, extras, .Find)) is .Err(.Argument(_))
+    assert (try first_stage(WatchOptions { resume_after: .Some(bson.doc()), more: bson.doc().with("startAfter", bson.doc()) })) is .Err(.Argument(_))
+}
+
+test "an acknowledged write requires counts, well formed errors and valid positions" {
+    let n = bson.doc().with("n", 1i32)
+    for bad in [bson.doc(), bson.doc().with("n", -1i32), bson.doc().with("n", 0i32), bson.doc().with("n", 1.0f64), n.clone().with("writeErrors", false), n.clone().with("writeConcernError", "failed"),
+        n.clone().with("writeConcernError", bson.doc()), n.clone().with("errorLabels", 0i32),
+        n.clone().with("writeErrors", bson.array([bson.doc().with("code", 42i32).with("index", 1i32).with("errmsg", "bad")]))] {
+        let out = internal.command.Outcome.new()
+        assert (try out.add_insert(bad, [7u64])) is .Err(.Protocol(_))
+    }
+    for bad in [n.clone(), n.clone().with("nModified", 2i32), n.clone().with("nModified", 0i32).with("upserted", "wrong"),
+        n.clone().with("nModified", 0i32).with("upserted", bson.array([bson.doc().with("index", 0i32)]))] {
+        let out = internal.command.Outcome.new()
+        assert (try out.add_update(bad, [7u64])) is .Err(.Protocol(_))
+    }
+    let out = internal.command.Outcome.new()
+    assert (try out.add_delete(bson.doc(), [0u64])) is .Err(.Protocol(_))
+    let huge = bson.doc().with("n", std.i64.MAX)
+    out.add_delete(huge, [0u64])?
+    out.add_delete(huge, [0u64])?
+    assert (try out.add_delete(huge, [0u64])) is .Err(.Protocol(_))
+}
+
+test "a change stream cannot silently lose a malformed post-batch checkpoint" {
+    let cursor = bson.doc().with("id", 0i64).with("firstBatch", bson.array([bson.doc()])).with("postBatchResumeToken", 1i32)
+    assert (try read_batch(bson.doc().with("cursor", cursor), "firstBatch")) is .Err(.Protocol(_))
+}
+
+test "uncertain commit errors retain server information and are distinct from invalid concerns" {
+    for code in [50i32, 64, 79, 100] {
+        let reply = bson.doc().with("writeConcernError", bson.doc().with("code", code).with("errmsg", "unconfirmed").with("errInfo", bson.doc().with("wtimeout", true)))
+        let e = commit_error((try internal.command.check_concern(reply)).err() ?? Error.Closed(""))
+        assert e.has_label("UnknownTransactionCommitResult") == (code != 79 && code != 100)
+        assert e.code() == .Some(code)
+        let .Write(w) = e else { assert false; return }
+        assert w.concern is .Some(c) && c.details.contains("wtimeout")
+    }
+    let retry = commit_error(.Server(ServerError { code: 91, name: "", message: "", labels: ["RetryableWriteError"] }))
+    assert retry.has_label("UnknownTransactionCommitResult") && retry.has_label("RetryableWriteError")
+    assert commit_error(.NoServer { reason: "no primary" }).has_label("UnknownTransactionCommitResult")
+}

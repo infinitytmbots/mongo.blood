@@ -1,0 +1,111 @@
+/// Server discovery and selection, on hand-written cases. The official suite runs separately.
+namespace mongo.tests
+
+priv fn hello_primary(hosts: Vec<str>) -> bson.Document {
+    bson.doc().with("ok", 1i32).with("isWritablePrimary", true).with("setName", "rs").with("hosts", hosts)
+        .with("minWireVersion", 0i32).with("maxWireVersion", 21i32).with("setVersion", 1i32)
+        .with("electionId", bson.ObjectId.ZERO).with("logicalSessionTimeoutMinutes", 30i32)
+        .with("maxWriteBatchSize", 1000i32).with("maxMessageSizeBytes", 2_000_000i32).with("maxBsonObjectSize", 1_000_000i32)
+}
+
+priv fn hello_secondary(hosts: Vec<str>) -> bson.Document {
+    bson.doc().with("ok", 1i32).with("isWritablePrimary", false).with("secondary", true).with("setName", "rs").with("hosts", hosts)
+        .with("maxWireVersion", 21i32).with("tags", bson.doc().with("dc", "ny")).with("logicalSessionTimeoutMinutes", 20i32)
+}
+
+priv fn at(host: str) -> mongo.Address from {} { mongo.Address { host: host.clone() } }
+
+priv fn seen(mut t: mongo.internal.topology.Topology, host: str, hello: bson.Document) { t.update(mongo.internal.topology.Server.from_hello(at(host), hello)) }
+
+test "a single host turns out to be a replica set, and the others are found through it" {
+    let t = mongo.internal.topology.Topology.new(config("mongodb://a")?)
+    assert t.kind() == .Unknown && t.servers().len() == 1
+    assert t.select(.Write, 15).is_empty()
+    seen(mut t, "a", hello_primary(["a:27017", "b:27017"]))
+    assert t.kind() == .WithPrimary && t.servers().len() == 2 && t.set_name() == "rs"
+    seen(mut t, "b", hello_secondary(["a:27017", "b:27017"]))
+    assert t.session_minutes() == .Some(20)
+    assert [t.servers()[i].address.host.clone() for i in t.select(.Write, 15)] == ["a"]
+    let secondary = mongo.internal.topology.Need.Read(mongo.ReadPreference { mode: .Secondary })
+    assert [t.servers()[i].address.host.clone() for i in t.select(secondary, 15)] == ["b"]
+    let tagged = mongo.internal.topology.Need.Read(mongo.ReadPreference { mode: .Secondary, tag_sets: [bson.doc().with("dc", "la")] })
+    assert t.select(tagged, 15).is_empty()
+}
+
+test "a server's limits come from its hello reply" {
+    let s = mongo.internal.topology.Server.from_hello(at("a"), hello_primary(["a:27017"]))
+    assert (s.max_document, s.max_message, s.max_batch) == (1_000_000, 2_000_000, 1000)
+    let plain = mongo.internal.topology.Server.from_hello(at("a"), bson.doc().with("ok", 1i32))
+    assert plain.kind == .Standalone && (plain.max_document, plain.max_message, plain.max_batch) == (16_777_216, 48_000_000, 100_000)
+    let silly = mongo.internal.topology.Server.from_hello(at("a"), bson.doc().with("ok", 1i32).with("maxWriteBatchSize", -1i32).with("maxMessageSizeBytes", 9e18f64))
+    assert (silly.max_message, silly.max_batch) == (48_000_000, 100_000)
+}
+
+test "a failed connection marks the server unknown until it is seen again" {
+    let t = mongo.internal.topology.Topology.new(config("mongodb://a/?replicaSet=rs")?)
+    seen(mut t, "a", hello_primary(["a:27017"]))
+    t.on_network_error(at("a"), 0, false)
+    assert t.kind() == .NoPrimary && t.servers()[0].kind == .Unknown && t.generation(at("a")) == 1
+    // The same failure seen by a second, older connection changes nothing.
+    seen(mut t, "a", hello_primary(["a:27017"]))
+    t.on_network_error(at("a"), 0, false)
+    assert t.kind() == .WithPrimary && t.generation(at("a")) == 1
+}
+
+test "a timeout doesn't mean the server is gone" {
+    let t = mongo.internal.topology.Topology.new(config("mongodb://a/?replicaSet=rs")?)
+    seen(mut t, "a", hello_primary(["a:27017"]))
+    t.on_network_error(at("a"), 0, true)
+    assert t.kind() == .WithPrimary && t.generation(at("a")) == 0
+}
+
+test "a retry avoids the server that failed, if there is another" {
+    let t = mongo.internal.topology.Topology.new(config("mongodb://a,b/")?)
+    let mongos = bson.doc().with("ok", 1i32).with("msg", "isdbgrid").with("maxWireVersion", 21i32)
+    seen(mut t, "a", mongos)
+    assert t.select(.Write, 15, [at("a")]).len() == 1
+    seen(mut t, "b", mongos)
+    assert [t.servers()[i].address.host.clone() for i in t.select(.Write, 15, [at("a")])] == ["b"]
+}
+
+test "servers too old or too new are named" {
+    let t = mongo.internal.topology.Topology.new(config("mongodb://a")?)
+    seen(mut t, "a", bson.doc().with("ok", 1i32).with("minWireVersion", 0i32).with("maxWireVersion", 5i32))
+    assert (t.incompatibility() ?? "").contains("a:27017")
+}
+
+test "a topology describes itself for error messages" {
+    let t = mongo.internal.topology.Topology.new(config("mongodb://a,b/?replicaSet=rs")?)
+    seen(mut t, "a", hello_secondary(["a:27017", "b:27017"]))
+    t.on_unreachable(at("b"), "connection refused")
+    assert t.describe() == "a:27017 is a secondary; b:27017 is unknown (connection refused)"
+}
+
+test "while an operation waits, every server is asked again, unknown ones first" {
+    let t = mongo.internal.topology.Topology.new(config("mongodb://a,b/?replicaSet=rs")?)
+    seen(mut t, "a", hello_secondary(["a:27017", "b:27017"]))
+    assert t.next_check(.Any, 0, 1000) == .Some(at("b"))
+    assert t.next_check(.Any, 0, 1000) == .Some(at("a"))
+    assert t.next_check(.Any, 500, 1000) == .None
+    // Half a second later both are due again, though both answered: one may be the primary by now.
+    seen(mut t, "b", hello_secondary(["a:27017", "b:27017"]))
+    assert t.next_check(.Any, 1001, 2000) is .Some(_)
+    assert t.next_check(.Any, 1001, 2000) is .Some(_)
+    assert t.next_check(.Unknown, 3000, 3000) == .None
+    assert t.next_check(.Known, 3000, 3000) is .Some(_)
+}
+
+test "a wrong replica set name is explained" {
+    let t = mongo.internal.topology.Topology.new(config("mongodb://a/?replicaSet=other")?)
+    seen(mut t, "a", hello_primary(["a:27017"]))
+    assert t.describe() == "a:27017 is in replica set 'rs', and 'other' was asked for"
+    let alone = mongo.internal.topology.Topology.new(config("mongodb://a/?replicaSet=other")?)
+    seen(mut alone, "a", bson.doc().with("ok", 1i32).with("maxWireVersion", 21i32))
+    assert alone.describe() == "a:27017 isn't in a replica set, and 'other' was asked for"
+}
+
+test "a reply that names a million members costs no more than one that names a hundred" {
+    let t = mongo.internal.topology.Topology.new(config("mongodb://a/")?)
+    seen(mut t, "a", hello_primary(["a:27017"].to_vec()).with("passives", ["h$i:1" for i in 0u64..100_000]))
+    assert t.servers().len() <= 100
+}

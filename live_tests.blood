@@ -1,0 +1,710 @@
+/// The whole client against a real server.
+///
+/// Set `MONGO_TEST_URL` to a server these tests may write to: they create and drop the database
+/// `blood_mongo_test`. Without it, they do nothing. Tests that need a replica set skip themselves
+/// on a standalone server.
+namespace mongo.tests
+
+priv const TEST_DB: str = "blood_mongo_test"
+
+@derive(Eq, bson.Model)
+struct Person {
+    @bson.Model(rename: "_id")
+    id: i32,
+    name: str,
+    age: i32 = 0,
+}
+
+priv fn test_url() -> Option<str> needs { std.sys.Env } fails { mongo.Error } {
+    let url = std.sys.Env.var("MONGO_TEST_URL")
+    if url is .None && (std.sys.Env.var("MONGO_TEST_REQUIRE_FAILOVER") is .Some(_) || std.sys.Env.var("MONGO_TEST_REQUIRE_FAULTS") is .Some(_)) {
+        fail .Config("live tests require MONGO_TEST_URL")
+    }
+    url
+}
+
+/// The client under test, or `.None` when no server is configured.
+priv fn live() -> Option<mongo.Client> needs { mongo.Io, std.sys.Env } fails { mongo.Error } {
+    let .Some(url) = test_url()? else { return .None }
+    .Some(mongo.Client.connect(url)?)
+}
+
+test "live: insert, find, update and delete" {
+    provide { std.sys.Host } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        let people = client.collection(TEST_DB, "crud")
+        people.drop()?
+        let ids = people.insert_many([Person { id: 1, name: "Ada", age: 36 }, Person { id: 2, name: "Bo", age: 20 }, Person { id: 3, name: "Cam", age: 41 }])?
+        assert ids == [.Int32(1), .Int32(2), .Int32(3)]
+        let ada: Option<Person> = people.find_one(bson.doc().with("name", "Ada"))?
+        assert ada == .Some(Person { id: 1, name: "Ada", age: 36 })
+        assert people.find_one<Person>(bson.doc().with("name", "nobody"))? == .None
+
+        let adults = people.find(bson.doc().with("age", bson.doc().with(r"$gte", 30i32)), mongo.FindOptions { sort: bson.doc().with("age", -1i32) })?
+        assert [p.name.clone() for p in adults.all<Person>()?] == ["Cam", "Ada"]
+
+        let r = people.update_one(bson.doc().with("_id", 1i32), bson.doc().with(r"$inc", bson.doc().with("age", 1i32)))?
+        assert (r.matched, r.modified) == (1, 1) && r.upserted_id == .None
+        let up = people.update_one(bson.doc().with("_id", 9i32), bson.doc().with(r"$set", bson.doc().with("name", "Zed")), mongo.UpdateOptions { upsert: true })?
+        assert up.matched == 0 && up.upserted_id == .Some(.Int32(9))
+        assert people.replace_one(bson.doc().with("_id", 2i32), bson.doc().with("name", "Bob"))?.modified == 1
+        assert people.count_documents(bson.doc())? == 4 && people.estimated_document_count()? == 4
+        let names: Vec<str> = people.distinct("name", bson.doc())?
+        assert names == ["Ada", "Bob", "Cam", "Zed"]
+        assert people.delete_one(bson.doc().with("_id", 9i32))? == 1
+        assert people.delete_many(bson.doc())? == 3
+        assert people.count_documents(bson.doc())? == 0
+        people.drop()?
+    }
+}
+
+priv fn failure_of<T>(r: Result<T, mongo.Error>) -> mongo.Error { if r is .Err(e) { e.clone() } else { mongo.Error.Closed("it succeeded") } }
+
+/// Reads five documents of many, and returns them with the id the server knows the cursor by.
+priv fn first_five(numbers: mongo.Collection) -> (Vec<i32>, i64) needs { mongo.Io } fails { mongo.Error, bson.Error } {
+    let cursor = numbers.find(bson.doc(), mongo.FindOptions { sort: bson.doc().with("_id", 1i32), batch_size: 2 })?
+    defer cursor.close()
+    let out: Vec<i32> = []
+    while out.len() < 5 && cursor.next<bson.Document>()? is .Some(d) { out.push(d.get<i32>("_id")?) }
+    (out, cursor.id)
+}
+
+test "live: a cursor fetches batches, stops early, and reads into structs" {
+    provide { std.sys.Host } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        let numbers = client.collection(TEST_DB, "cursor")
+        numbers.drop()?
+        numbers.insert_many([bson.doc().with("_id", i.to_i32()) for i in 0u64..250].view_of())?
+        let by_id = mongo.FindOptions { sort: bson.doc().with("_id", 1i32), batch_size: 100 }
+        let all = numbers.find(bson.doc(), by_id)?.all<bson.Document>()?
+        assert all.len() == 250 && all[249].get<i32>("_id")? == 249
+        assert numbers.find(bson.doc(), mongo.FindOptions { limit: 150, batch_size: 100, skip: 10 })?.all<bson.Document>()?.len() == 150
+
+        let (five, id) = first_five(numbers)?
+        assert five == [0, 1, 2, 3, 4] && id != 0
+        // Closing told the server, so it doesn't know the cursor any more.
+        let gone = failure_of(try client.database(TEST_DB).run_command(bson.doc().with("getMore", id).with("collection", "cursor")))
+        assert gone.code() == .Some(43)
+
+        let sum = numbers.aggregate([bson.doc().with(r"$group", bson.doc().with("_id", bson.Value.Null).with("n", bson.doc().with(r"$sum", r"$_id")))])?.all<bson.Document>()?
+        assert sum[0].get<i64>("n")? == 31_125
+        numbers.drop()?
+    }
+}
+
+test "live: errors say what failed, and unique indexes hold" {
+    provide { std.sys.Host } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        let users = client.collection(TEST_DB, "errors")
+        users.drop()?
+        assert users.create_index(bson.doc().with("email", 1i32), mongo.IndexOptions { unique: true })? == "email_1"
+        assert users.create_index(bson.doc().with("email", 1i32), mongo.IndexOptions { unique: true })? == "email_1"
+        assert users.list_indexes()?.len() == 2
+        let id = users.insert_one(bson.doc().with("email", "a@x"))?
+        assert id is .ObjectId(_)
+        assert users.insert_one(bson.doc().with_value("_id", .Null).with("email", "null"))? == .Null
+        assert users.delete_one(bson.doc().with_value("_id", .Null))? == 1
+        let again = failure_of(try users.insert_one(bson.doc().with("email", "a@x")))
+        assert again.is_duplicate_key()
+
+        // In order, the write stops at the failure. Out of order, the rest goes through.
+        let writes: Vec<mongo.Write> = [
+            .Insert(bson.doc().with("email", "b@x")), .Insert(bson.doc().with("email", "a@x")), .Insert(bson.doc().with("email", "c@x")),
+            .UpdateMany { filter: bson.doc(), update: bson.doc().with(r"$set", bson.doc().with("seen", true)), upsert: false },
+            .DeleteOne { filter: bson.doc().with("email", "a@x") },
+        ]
+        let .Write(stopped) = failure_of(try users.bulk_write(writes)) else { assert false; return }
+        assert stopped.errors.len() == 1 && stopped.errors[0].index == 1 && stopped.result.inserted == 1 && stopped.result.matched == 0
+        assert users.delete_one(bson.doc().with("email", "b@x"))? == 1
+        let .Write(rest) = failure_of(try users.bulk_write(writes, mongo.BulkOptions { ordered: false })) else { assert false; return }
+        assert rest.errors.len() == 1 && rest.errors[0].index == 1
+        assert (rest.result.inserted, rest.result.matched, rest.result.deleted) == (2, 3, 1)
+
+        let bad = failure_of(try { users.find(bson.doc().with(r"$nope", 1i32))?.close() })
+        assert bad.code() == .Some(2) && "$bad".contains(r"$nope")
+        users.drop_index("email_1")?
+        assert users.list_indexes()?.len() == 1
+        assert (try users.drop_index("*")) is .Err(.Argument(_))
+        assert (try users.update_one(bson.doc(), bson.doc().with("a", 1i32))) is .Err(.Argument(_))
+        users.drop()?
+    }
+}
+
+test "live: find and change in one step" {
+    provide { std.sys.Host } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        let jobs = client.collection(TEST_DB, "modify")
+        jobs.drop()?
+        jobs.insert_many([Person { id: 1, name: "low", age: 1 }, Person { id: 2, name: "high", age: 9 }])?
+        let highest = mongo.FindAndModifyOptions { sort: bson.doc().with("age", -1i32) }
+        let before: Option<Person> = jobs.find_one_and_update(bson.doc(), bson.doc().with(r"$set", bson.doc().with("name", "taken")), highest)?
+        assert before == .Some(Person { id: 2, name: "high", age: 9 })
+        let after: Option<Person> = jobs.find_one_and_replace(bson.doc().with("_id", 1i32), bson.doc().with("name", "new"), mongo.FindAndModifyOptions { return_new: true })?
+        assert after == .Some(Person { id: 1, name: "new" })
+        let gone: Option<Person> = jobs.find_one_and_delete(bson.doc().with("_id", 2i32))?
+        assert gone == .Some(Person { id: 2, name: "taken", age: 9 })
+        assert jobs.find_one_and_delete<Person>(bson.doc().with("_id", 2i32))? == .None
+        jobs.drop()?
+    }
+}
+
+test "live: many documents and big documents are split into as many messages as needed" {
+    provide { std.sys.Host } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        let big = client.collection(TEST_DB, "big")
+        big.drop()?
+        let text = "x".repeat(6_000_000)
+        let ids = big.insert_many([bson.doc().with("text", text) for _ in 0u64..9].view_of())?
+        assert ids.len() == 9
+        assert big.count_documents(bson.doc().with("_id", bson.doc().with(r"$in", ids)))? == 9
+        assert big.count_documents(bson.doc())? == 9
+        let back = big.find(bson.doc())?.all<bson.Document>()?
+        assert back.len() == 9 && back[8].get<str>("text")?.len() == 6_000_000
+        let large = bson.doc().with("text", "x".repeat(17_000_000))
+        assert (try big.insert_one(large)) is .Err(.Bson(.TooLarge { .. }))
+        let invalid: Vec<mongo.Write> = [.DeleteMany { filter: bson.doc() }, .Insert(large)]
+        assert (try big.bulk_write(invalid)) is .Err(.Bson(.TooLarge { .. }))
+        assert big.count_documents(bson.doc())? == 9
+        big.drop()?
+    }
+}
+
+priv fn add_many(c: mongo.Collection, n: u64) -> bool needs { mongo.Io } {
+    for _ in 0..n { if (try c.update_one(bson.doc().with("_id", 1i32), bson.doc().with(r"$inc", bson.doc().with("n", 1i32)))) is .Err(_) { return false } }
+    true
+}
+
+priv fn slow_reads(c: mongo.Collection) -> bool needs { mongo.Io } {
+    for _ in 0u64..2 { if (try { c.find(bson.doc().with(r"$where", "sleep(1200) || true"))?.all<bson.Document>()? }) is .Err(_) { return false } }
+    true
+}
+
+/// Eight tasks count to 200 together, over fewer connections than tasks. Then slow reads keep all
+/// connections busy while the client wants to look at the servers again.
+priv fn count_together(url: str) -> i32 needs { mongo.Io, std.tasks.Tasks } fails { mongo.Error, bson.Error } {
+    let config = mongo.Config.from_url(url)?
+    config.max_pool_size = 3
+    config.heartbeat_ms = 500
+    let client = mongo.Client.connect_with(config)?
+    defer client.close()
+    let counter = client.collection(TEST_DB, "tasks")
+    counter.drop()?
+    counter.insert_one(bson.doc().with("_id", 1i32).with("n", 0i32))?
+    let fine = std.tasks.par_map([0u64, 1, 2, 3, 4, 5, 6, 7].to_vec(), { _i => add_many(counter, 25) })
+    let d: Option<bson.Document> = counter.find_one(bson.doc())?
+    counter.drop()?
+    counter.insert_one(bson.doc())?
+    let patient = std.tasks.par_map([0u64, 1, 2, 3, 4, 5].to_vec(), { _i => slow_reads(counter) })
+    counter.drop()?
+    // Nothing was wrong with the server, so its connections must not have been thrown away.
+    let cleared = std.sync.Shared.with_mutex(client.state) { mut s =>
+        let n: u64 = 0
+        for server in s.topology.servers() { n += server.generation }
+        n
+    }
+    if fine.contains(false) || patient.contains(false) || cleared != 0 { -1 } else { (d ?? bson.doc()).get<i32>("n")? }
+}
+
+test "live: tasks share one client and its pool" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let url = std.sys.Env.var("MONGO_TEST_URL")
+        let counted = if url is .Some(u) { count_together(u)? } else { 200 }
+        assert counted == 200
+    }
+}
+
+test "live: unacknowledged writes, concerns and time limits" {
+    provide { std.sys.Host } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        let log = client.collection(TEST_DB, "concerns")
+        log.drop()?
+        log.options.write_concern = .Some(mongo.WriteConcern { w: .Some(.Nodes(0)) })
+        log.insert_one(bson.doc().with("a", 1i32))?
+        assert (try log.delete_one(bson.doc())) is .Err(.Argument(_))
+        assert (try log.update_many(bson.doc(), bson.doc().with(r"$set", bson.doc().with("a", 99i32)))) is .Err(.Argument(_))
+        assert (try log.find_one_and_delete<bson.Document>(bson.doc())) is .Err(.Argument(_))
+        let writes: Vec<mongo.Write> = [.DeleteOne { filter: bson.doc().with("a", 99i32) }]
+        assert (try log.bulk_write(writes)) is .Err(.Argument(_))
+        log.bulk_write_unacknowledged(writes)?
+        log.options.write_concern = .Some(mongo.WriteConcern { w: .Some(.Majority), journal: .Some(true) })
+        log.options.read_concern = .Some("local")
+        log.insert_one(bson.doc().with("a", 2i32))?
+        assert log.count_documents(bson.doc())? == 2
+
+        log.options.timeout_ms = .Some(200)
+        let slow = bson.doc().with(r"$where", "sleep(2000) || true")
+        let started = std.sys.Clock.now()
+        let e = failure_of(try { log.find(slow)?.all<bson.Document>()? })
+        assert e is .Timeout { .. } || e.code() == .Some(50)
+        assert std.sys.Clock.now() - started < 1_500_000_000
+        log.options.timeout_ms = .None
+        assert log.count_documents(bson.doc())? == 2
+        log.drop()?
+    }
+}
+
+test "live: names of databases and collections" {
+    provide { std.sys.Host } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        let db = client.database("blood_mongo_names")
+        db.drop()?
+        db.collection("one").insert_one(bson.doc())?
+        db.collection("two").insert_one(bson.doc())?
+        let names = db.collection_names()?
+        names.sort()
+        assert names == ["one", "two"] && client.database_names()?.contains("blood_mongo_names")
+        db.drop()?
+        assert !client.database_names()?.contains("blood_mongo_names")
+    }
+}
+
+priv fn total(c: mongo.Collection) -> i64 needs { mongo.Io } fails { mongo.Error, bson.Error } {
+    let sum: i64 = 0
+    for d in c.find(bson.doc())?.all<bson.Document>()? { sum += d.get<i64>("n")? }
+    sum
+}
+
+priv fn move_money(accounts: mongo.Collection, amount: i64) needs { mongo.Io } fails { mongo.Error } {
+    let _ = accounts.update_one(bson.doc().with("_id", "a"), bson.doc().with(r"$inc", bson.doc().with("n", -amount)))?
+    let _ = accounts.update_one(bson.doc().with("_id", "b"), bson.doc().with(r"$inc", bson.doc().with("n", amount)))?
+}
+
+test "live: a transaction happens completely or not at all" {
+    provide { std.sys.Host } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        if !client.database("admin").run_command(bson.doc().with("hello", 1i32))?.contains("setName") { return }
+        let accounts = client.collection(TEST_DB, "accounts")
+        accounts.drop()?
+        accounts.insert_many([bson.doc().with("_id", "a").with("n", 100i64), bson.doc().with("_id", "b").with("n", 0i64)])?
+
+        let session = client.start_session()?
+        defer session.close()
+        let inside = session.collection(TEST_DB, "accounts")
+        session.begin()?
+        move_money(inside, 30)?
+        // The change is visible inside, but not outside until it is committed.
+        assert (inside.find_one<bson.Document>(bson.doc().with("_id", "b"))? ?? bson.doc()).get<i64>("n")? == 30
+        assert (accounts.find_one<bson.Document>(bson.doc().with("_id", "b"))? ?? bson.doc()).get<i64>("n")? == 0
+        session.commit()?
+        assert (accounts.find_one<bson.Document>(bson.doc().with("_id", "b"))? ?? bson.doc()).get<i64>("n")? == 30
+
+        session.begin()?
+        move_money(inside, 50)?
+        assert (try session.begin()) is .Err(.Closed(_))
+        session.abort()
+        assert (accounts.find_one<bson.Document>(bson.doc().with("_id", "b"))? ?? bson.doc()).get<i64>("n")? == 30
+        assert (try session.commit()) is .Err(.Closed(_))
+
+        // A document that can't be written doesn't confuse the transaction it was meant for.
+        session.begin()?
+        assert (try inside.insert_one(bson.doc().with("a\0", 1i32))) is .Err(.Bson(_))
+        move_money(inside, 5)?
+        session.commit()?
+        assert (accounts.find_one<bson.Document>(bson.doc().with("_id", "b"))? ?? bson.doc()).get<i64>("n")? == 35
+
+        // Two transactions that touch the same document: the second is told to start over.
+        let other = client.start_session()?
+        defer other.close()
+        session.begin()?
+        other.begin()?
+        move_money(inside, 1)?
+        let clash = failure_of(try move_money(other.collection(TEST_DB, "accounts"), 1))
+        assert clash.has_label("TransientTransactionError")
+        session.commit()?
+        assert total(accounts)? == 100
+        // Outside a transaction, a session reads its own writes.
+        inside.update_one(bson.doc().with("_id", "a"), bson.doc().with(r"$set", bson.doc().with("n", 7i64)))?
+        assert (inside.find_one<bson.Document>(bson.doc().with("_id", "a"))? ?? bson.doc()).get<i64>("n")? == 7
+    }
+}
+
+/// A client whose name the server can tell apart, so that faults hit only its commands.
+priv fn live_as(name: str) -> Option<mongo.Client> needs { mongo.Io, std.sys.Env } fails { mongo.Error } {
+    let .Some(url) = test_url()? else { return .None }
+    let config = mongo.Config.from_url(url)?
+    config.app_name = name.clone()
+    .Some(mongo.Client.connect_with(config)?)
+}
+
+/// Makes the server misbehave for the next `times` commands of these names from client `name`.
+priv fn sabotage(client: mongo.Client, name: str, times: i32, commands: Vec<str>, how: bson.Document) needs { mongo.Io } fails { mongo.Error } {
+    let data = how.clone().with("failCommands", commands).with("appName", name)
+    let _ = client.database("admin").run_command(bson.doc().with("configureFailPoint", "failCommand").with("mode", bson.doc().with("times", times)).with("data", data))?
+}
+
+/// Turns faults off. Fails on servers that weren't started with `enableTestCommands`.
+priv fn behave(client: mongo.Client) needs { mongo.Io } fails { mongo.Error } {
+    let _ = client.database("admin").run_command(bson.doc().with("configureFailPoint", "failCommand").with("mode", "off"))?
+}
+
+priv fn writes_survive_faults(client: mongo.Client) needs { mongo.Io, std.test.Asserts } fails { mongo.Error } {
+    let hang_up = bson.doc().with("closeConnection", true)
+    let log = client.collection(TEST_DB, "faults")
+    log.drop()?
+    log.insert_one(bson.doc().with("_id", 0i32))?
+
+    // One failure is hidden by the second try.
+    sabotage(client, APP, 1, ["insert"], hang_up)?
+    log.insert_one(bson.doc().with("_id", 1i32))?
+    sabotage(client, APP, 1, ["find"], hang_up)?
+    assert log.find(bson.doc())?.all<bson.Document>()?.len() == 2
+    sabotage(client, APP, 1, ["update"], bson.doc().with("errorCode", 91i32).with("errorLabels", bson.array(["RetryableWriteError"])))?
+    assert log.update_one(bson.doc().with("_id", 1i32), bson.doc().with(r"$set", bson.doc().with("x", 1i32)))?.modified == 1
+    // The write happens, and only the answer is lost.
+    let late = bson.doc().with("writeConcernError", bson.doc().with("code", 91i32).with("errmsg", "shutting down").with("errorLabels", bson.array(["RetryableWriteError"]))).with("errorLabels", bson.array(["RetryableWriteError"]))
+    sabotage(client, APP, 1, ["insert"], late)?
+    log.insert_one(bson.doc().with("_id", 2i32))?
+    assert log.count_documents(bson.doc())? == 3
+
+    // Two failures are reported, and a write to many documents is never repeated.
+    sabotage(client, APP, 2, ["insert"], hang_up)?
+    assert (try log.insert_one(bson.doc().with("_id", 3i32))) is .Err(.Network { .. })
+    sabotage(client, APP, 1, ["update"], hang_up)?
+    assert (try log.update_many(bson.doc(), bson.doc().with(r"$inc", bson.doc().with("x", 1i32)))) is .Err(.Network { .. })
+    assert log.count_documents(bson.doc())? == 3
+    log.drop()?
+}
+
+priv fn commits_survive_faults(client: mongo.Client) needs { mongo.Io, std.test.Asserts } fails { mongo.Error } {
+    let hang_up = bson.doc().with("closeConnection", true)
+    let log = client.collection(TEST_DB, "commits")
+    log.drop()?
+    log.insert_one(bson.doc().with("_id", 0i32))?
+    let session = client.start_session()?
+    defer session.close()
+    session.begin()?
+    session.collection(TEST_DB, "commits").insert_one(bson.doc().with("_id", 1i32))?
+    sabotage(client, APP, 1, ["commitTransaction"], hang_up)?
+    session.commit()?
+    assert log.count_documents(bson.doc())? == 2
+
+    session.begin()?
+    session.collection(TEST_DB, "commits").insert_one(bson.doc().with("_id", 2i32))?
+    sabotage(client, APP, 2, ["commitTransaction"], hang_up)?
+    let unknown = failure_of(try session.commit())
+    assert unknown.has_label("UnknownTransactionCommitResult")
+    session.commit()?
+    assert log.count_documents(bson.doc())? == 3
+
+    let calls: u64 = 0
+    sabotage(client, APP, 2, ["commitTransaction"], hang_up)?
+    session.with_transaction { s =>
+        calls += 1
+        try s.collection(TEST_DB, "commits").insert_one(bson.doc().with("_id", 3i32))
+    }?
+    assert calls == 1 && log.count_documents(bson.doc())? == 4
+    log.drop()?
+}
+
+test "live: reads can go to a secondary, and writes survive a new primary" {
+    provide { std.sys.Host } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        let hello = client.database("admin").run_command(bson.doc().with("hello", 1i32))?
+        if (hello.get<Vec<str>>("hosts") ?? []).len() < 3 {
+            assert std.sys.Env.var("MONGO_TEST_REQUIRE_FAILOVER") is .None
+            return
+        }
+        let log = client.collection(TEST_DB, "failover")
+        log.drop()?
+        log.options.write_concern = .Some(mongo.WriteConcern { w: .Some(.Nodes(3)), timeout_ms: 10_000 })
+        for i in 0i32..10 { log.insert_one(bson.doc().with("_id", i))? }
+        let copy = client.collection(TEST_DB, "failover")
+        copy.options.read_preference = .Some(mongo.ReadPreference { mode: .Secondary })
+        assert copy.find(bson.doc())?.all<bson.Document>()?.len() == 10
+
+        // The primary refuses the next write, so the client has to find the new one.
+        let _ = try client.database("admin").run_command(bson.doc().with("replSetStepDown", 10i32).with("force", true))
+        log.options.write_concern = .Some(mongo.WriteConcern { w: .Some(.Majority) })
+        for i in 10i32..30 { log.insert_one(bson.doc().with("_id", i))? }
+        assert log.count_documents(bson.doc())? == 30
+        let after = client.database("admin").run_command(bson.doc().with("hello", 1i32))?
+        // The same server may win again, but only in a new election.
+        assert after.get<bson.ObjectId>("electionId")? != hello.get<bson.ObjectId>("electionId")?
+        log.drop()?
+    }
+}
+
+test "live: every operation takes the server's other options" {
+    provide { std.sys.Host } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        let db = client.database(TEST_DB)
+        db.collection("options").drop()?
+        db.create_collection("options", bson.doc().with("validator", bson.doc().with("n", bson.doc().with(r"$type", "int"))))?
+        assert failure_of(try db.create_collection("options", bson.doc().with("capped", true).with("size", 4096i32))).code() == .Some(48)
+        let people = db.collection("options")
+        assert (try people.insert_one(bson.doc().with("n", "text"))) is .Err(.Write(_))
+        people.insert_many([bson.doc().with("n", 1i32).with("name", "ada"), bson.doc().with("n", 2i32).with("name", "ADA")])?
+
+        // Letter case doesn't matter with this collation, so both match.
+        let any_case = bson.doc().with("collation", bson.doc().with("locale", "en").with("strength", 2i32))
+        let ada = bson.doc().with("name", "Ada")
+        let scope = mongo.FindOptions { more: bson.doc().with("filter", bson.doc().with("n", 2i32)) }
+        assert (try people.find_one<bson.Document>(bson.doc().with("n", 1i32), scope)) is .Err(.Argument(_))
+        let many = mongo.UpdateOptions { more: bson.doc().with("multi", true) }
+        assert (try people.update_one(bson.doc(), bson.doc().with(r"$set", bson.doc().with("bad", true)), many)) is .Err(.Argument(_))
+        assert people.count_documents(bson.doc().with("bad", true))? == 0
+        assert people.update_many(ada, bson.doc().with(r"$set", bson.doc().with("seen", true)), mongo.UpdateOptions { more: any_case.clone() })?.matched == 2
+        let match_ada: Vec<bson.Document> = [bson.doc().with(r"$match", ada)]
+        assert people.aggregate(match_ada, mongo.AggregateOptions { batch_size: 1, more: any_case.clone() })?.all<bson.Document>()?.len() == 2
+        assert people.aggregate(match_ada)?.all<bson.Document>()?.is_empty()
+        let changed: Option<bson.Document> = people.find_one_and_update(ada, bson.doc().with(r"$inc", bson.doc().with("n", 1i32)), mongo.FindAndModifyOptions { more: any_case.clone() })?
+        assert changed is .Some(_)
+        people.create_index(bson.doc().with("name", 1i32), mongo.IndexOptions { more: any_case.clone() })?
+        assert people.list_indexes()?[1].contains("collation")
+        people.drop()?
+    }
+}
+
+priv fn transfer(s: mongo.Session, into: str, amount: i64) -> i64 needs { mongo.Io } fails { mongo.Error } {
+    let accounts = s.collection(TEST_DB, into)
+    move_money(accounts, amount)?
+    amount
+}
+
+priv fn is_replica_set(client: mongo.Client) -> bool needs { mongo.Io } fails { mongo.Error } {
+    client.database("admin").run_command(bson.doc().with("hello", 1i32))?.contains("setName")
+}
+
+priv fn balance(client: mongo.Client, from: str, id: str) -> i64 needs { mongo.Io } fails { mongo.Error, bson.Error } {
+    let found: Option<bson.Document> = client.collection(TEST_DB, from).find_one(bson.doc().with("_id", id))?
+    (found ?? bson.doc()).get<i64>("n")?
+}
+
+test "live: a transaction block commits or undoes everything" {
+    provide { std.sys.Host } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        if !is_replica_set(client)? { return }
+        let accounts = client.collection(TEST_DB, "blocks")
+        accounts.drop()?
+        accounts.insert_many([bson.doc().with("_id", "a").with("n", 100i64), bson.doc().with("_id", "b").with("n", 0i64)])?
+        let session = client.start_session()?
+        defer session.close()
+        assert session.with_transaction { s => try transfer(s, "blocks", 30) }? == 30
+        assert balance(client, "blocks", "b")? == 30
+
+        // An error undoes the work and isn't retried.
+        let tries: u64 = 0
+        let failed: Result<i64, mongo.Error> = try session.with_transaction { s =>
+            tries += 1
+            let _ = transfer(s, "blocks", 50)?
+            Result<i64, mongo.Error>.Err(.Argument("changed my mind"))
+        }
+        assert failed == .Err(.Argument("changed my mind")) && tries == 1
+        // Nothing is left open, so the session can go on.
+        session.begin()?
+        session.abort()
+        assert balance(client, "blocks", "b")? == 30
+
+        session.begin()?
+        transfer(session, "blocks", 1)?
+        let nested: Result<i64, mongo.Error> = try session.with_transaction { s => try transfer(s, "blocks", 7) }
+        assert nested is .Err(.Closed(_))
+        session.commit()?
+        session.commit()?
+        assert balance(client, "blocks", "b")? == 31
+        accounts.drop()?
+    }
+}
+
+priv fn blocks_survive_faults(client: mongo.Client) needs { mongo.Io, std.test.Asserts } fails { mongo.Error, bson.Error } {
+    let accounts = client.collection(TEST_DB, "blocks_faults")
+    accounts.drop()?
+    accounts.insert_many([bson.doc().with("_id", "a").with("n", 70i64), bson.doc().with("_id", "b").with("n", 30i64)])?
+    let session = client.start_session()?
+    defer session.close()
+    // The server asks to start over, then a connection breaks. Each time the block runs again.
+    let start_over = bson.doc().with("errorCode", 112i32).with("errorLabels", bson.array(["TransientTransactionError"]))
+    for how in [start_over.clone(), bson.doc().with("closeConnection", true)] {
+        sabotage(client, APP, 2, ["update"], how)?
+        let tries: u64 = 0
+        let moved = session.with_transaction { s =>
+            tries += 1
+            try transfer(s, "blocks_faults", 10)
+        }?
+        assert moved == 10 && tries == 3
+    }
+    assert balance(client, "blocks_faults", "a")? == 50 && balance(client, "blocks_faults", "b")? == 50
+    // A commit that is refused for the moment starts over too, and nothing happens twice.
+    sabotage(client, APP, 1, ["commitTransaction"], start_over)?
+    session.with_transaction { s => try transfer(s, "blocks_faults", 1) }?
+    assert balance(client, "blocks_faults", "a")? == 49 && balance(client, "blocks_faults", "b")? == 51
+    accounts.drop()?
+}
+
+/// The names of the next `n` changes, giving up after a few seconds.
+priv fn next_names(mut stream: mongo.ChangeStream, n: u64) -> Vec<str> needs { mongo.Io } fails { mongo.Error } {
+    let out: Vec<str> = []
+    for _ in 0u64..20 {
+        if out.len() == n { break }
+        if stream.next<bson.Document>(500)? is .Some(event) {
+            let kind = event.get<str>("operationType") ?? "?"
+            let key = event.get<bson.Document>("documentKey") ?? bson.doc()
+            out.push("${kind} ${key.get<i32>("_id") ?? -1}")
+        }
+    }
+    out
+}
+
+/// Watched as a whole, so no other test may write to it.
+priv const WATCH_DB: str = "blood_mongo_watch"
+
+test "live: a change stream reports changes, and carries on after a break" {
+    provide { std.sys.Host } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        if !is_replica_set(client)? { return }
+        let log = client.collection(WATCH_DB, "watched")
+        log.drop()?
+        log.insert_one(bson.doc().with("_id", 0i32))?
+        let stream = log.watch([], mongo.WatchOptions { full_document: true })?
+        defer stream.close()
+        let started = std.sys.Clock.now()
+        assert stream.next<bson.Document>(300)? == .None
+        assert std.sys.Clock.now() - started >= 250_000_000
+        assert stream.resume_token() is .Some(_)
+
+        let checkpoint = stream.resume_token()
+        for i in 1i32..4 { log.insert_one(bson.doc().with("_id", i))? }
+        assert (try stream.next<Person>(2000)) is .Err(.Bson(_))
+        assert stream.resume_token() == checkpoint
+        assert next_names(mut stream, 1)? == ["insert 1"]
+        let after_one = stream.resume_token()
+        log.update_one(bson.doc().with("_id", 1i32), bson.doc().with(r"$set", bson.doc().with("x", 5i32)))?
+        assert next_names(mut stream, 2)? == ["insert 2", "insert 3"]
+        let .Some(update) = stream.next<bson.Document>(5_000)? else { assert false; return }
+        assert update.get<bson.Document>("fullDocument")?.get<i32>("x")? == 5
+
+        // Another stream can start where this one was, and choose what it wants to see.
+        let only_inserts: Vec<bson.Document> = [bson.doc().with(r"$match", bson.doc().with("operationType", "insert"))]
+        let db = client.database(WATCH_DB)
+        let later = db.watch(only_inserts, mongo.WatchOptions { resume_after: after_one })?
+        defer later.close()
+        assert next_names(mut later, 2)? == ["insert 2", "insert 3"]
+
+        // Dropping the collection ends the stream.
+        log.drop()?
+        assert next_names(mut stream, 2)? == ["drop -1", "invalidate -1"]
+        assert (try stream.next<bson.Document>(200)) is .Err(.Closed(_))
+    }
+}
+
+priv fn streams_survive_faults(client: mongo.Client) needs { mongo.Io, std.test.Asserts } fails { mongo.Error } {
+    let log = client.collection(TEST_DB, "watched_faults")
+    log.drop()?
+    log.insert_one(bson.doc().with("_id", 1i32))?
+    let stream = log.watch([])?
+    defer stream.close()
+    // A broken connection, and a server that gives up. No change is lost or reported twice.
+    for how in [bson.doc().with("closeConnection", true), bson.doc().with("errorCode", 91i32).with("errorLabels", bson.array(["ResumableChangeStreamError"]))] {
+        sabotage(client, APP, 1, ["getMore"], how)?
+        log.delete_one(bson.doc().with("_id", 1i32))?
+        log.insert_one(bson.doc().with("_id", 1i32))?
+        assert next_names(mut stream, 2)? == ["delete 1", "insert 1"]
+    }
+    // An error that trying again can't fix is reported.
+    sabotage(client, APP, 1, ["getMore"], bson.doc().with("errorCode", 13i32))?
+    let refused = failure_of(try stream.next<bson.Document>(200))
+    assert refused.code() == .Some(13)
+    log.drop()?
+}
+
+/// The client name that faults are limited to.
+priv const APP: str = "blood-faults"
+
+/// A server holds one planned fault at a time, so these run one after another.
+test "live: faults" {
+    provide { std.sys.Host } {
+        let .Some(client) = move live_as(APP)? else { return }
+        defer client.close()
+        // Only servers started with enableTestCommands can do this.
+        if (try behave(client)) is .Err(_) || !is_replica_set(client)? {
+            assert std.sys.Env.var("MONGO_TEST_REQUIRE_FAULTS") is .None
+            return
+        }
+        defer { let _ = try behave(client) }
+        writes_survive_faults(client)?
+        let target = client.database("blood_mongo_drop_concern")
+        target.collection("data").insert_one(bson.doc())?
+        let unconfirmed = bson.doc().with("writeConcernError", bson.doc().with("code", 64i32).with("errmsg", "not confirmed"))
+        sabotage(client, APP, 1, ["dropDatabase"], unconfirmed)?
+        assert failure_of(try target.drop()).code() == .Some(64)
+        let slow = client.collection(TEST_DB, "deadline")
+        slow.drop()?
+        // Ordered insert and delete occupy separate commands. Each would fit a fresh budget.
+        sabotage(client, APP, 2, ["insert", "delete"], bson.doc().with("blockConnection", true).with("blockTimeMS", 300i32))?
+        slow.options.timeout_ms = .Some(450)
+        let result = try slow.bulk_write([.Insert(bson.doc()), .DeleteOne { filter: bson.doc() }])
+        let error = failure_of(result)
+        assert error is .Timeout { .. } || error.code() == .Some(50)
+        behave(client)?
+        slow.options.timeout_ms = .None
+        slow.drop()?
+        commits_survive_faults(client)?
+        blocks_survive_faults(client)?
+        streams_survive_faults(client)?
+    }
+}
+
+test "live: writes must meet their concern and transactions require acknowledgements" {
+    provide { std.sys.Host } {
+        let .Some(url) = test_url()? else { return }
+        let config = mongo.Config.from_url(url)?
+        config.write_concern = mongo.WriteConcern { w: .Some(.Nodes(0)) }
+        let client = mongo.Client.connect_with(config)?
+        defer client.close()
+        if !is_replica_set(client)? {
+            assert std.sys.Env.var("MONGO_TEST_REQUIRE_FAULTS") is .None
+            return
+        }
+        let s = client.start_session()?
+        defer s.close()
+        assert (try s.begin()) is .Err(.Argument(_))
+        assert (try client.database("blood_mongo_unacknowledged").drop()) is .Err(.Argument(_))
+        let c = client.collection(TEST_DB, "concern_source")
+        c.options.write_concern = .Some(mongo.WriteConcern {})
+        c.insert_one(bson.doc().with("n", 1i32))?
+        c.options.write_concern = .Some(mongo.WriteConcern { w: .Some(.Nodes(50)), timeout_ms: 250 })
+        let stages: Vec<bson.Document> = [bson.doc().with(r"$out", "concern_destination")]
+        assert (try { c.aggregate(stages)?.all<bson.Document>()? }) is .Err(.Write(_))
+        c.options.write_concern = .Some(mongo.WriteConcern {})
+        c.drop()?
+        let dest = client.collection(TEST_DB, "concern_destination")
+        dest.options.write_concern = .Some(mongo.WriteConcern {})
+        dest.drop()?
+    }
+}
+
+namespace mongo
+
+test "live: a saturated pool respects the operation deadline" {
+    provide { std.sys.Host } {
+        let url = std.sys.Env.var("MONGO_TEST_URL")
+        assert url is .Some(_) || std.sys.Env.var("MONGO_TEST_REQUIRE_FAULTS") is .None
+        let .Some(url) = url else { return }
+        let config = Config.from_url(url)?
+        config.max_pool_size = 1
+        let client = Client.connect_with(config)?
+        defer client.close()
+        let address = pick_server(client, .Write, [], deadline_after(3_000))?
+        let .Some(held) = move check_out(client, address, true, deadline_after(3_000))? else { assert false; return }
+        let c = client.collection("blood_mongo_test", "pool_deadline")
+        c.options.timeout_ms = .Some(75)
+        let started = std.sys.Clock.now()
+        let got = try c.estimated_document_count()
+        let elapsed = std.sys.Clock.now() - started
+        check_in(client, move held)
+        assert got is .Err(.Timeout { .. })
+        assert elapsed >= 50 * MS && elapsed < 1_000 * MS
+    }
+}

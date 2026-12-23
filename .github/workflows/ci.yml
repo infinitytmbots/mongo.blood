@@ -1,0 +1,66 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      BLOOD_VERSION: 0.0.19 # Keep in step with `toolchain` in package.blood.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check out MongoDB specifications
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: mongodb/specifications
+          ref: 49d9ac24315a5d4b3d0ab367bdc42b4374dd5e6d
+          path: .mongodb-specs
+          persist-credentials: false
+      - run: blood pkg lock
+      - run: python3 .github/scripts/api_docs.py --check
+      - run: blood check
+      - run: blood lint *.blood internal/*.blood
+      - name: Test with pinned fixtures
+        env:
+          MONGODB_SPECS: ${{ github.workspace }}/.mongodb-specs
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: |
+          test -d "$MONGODB_SPECS/source/uri-options/tests"
+          blood test --show-output
+      - name: Native parser checks
+        if: runner.os == 'Linux'
+        env:
+          MONGODB_SPECS: ${{ github.workspace }}/.mongodb-specs
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: blood test --asan conn_tests.blood wire_tests.blood dns_tests.blood scram_tests.blood command_tests.blood uri_tests.blood topology_tests.blood
+      - name: Resolve public DNS fixtures
+        if: runner.os == 'Linux'
+        env:
+          MONGODB_SPECS: ${{ github.workspace }}/.mongodb-specs
+          BLOOD_NO_VERDICT_CACHE: '1'
+          MONGO_TEST_DNS: '1'
+        run: blood test --timeout 100 -k 'official SRV' --show-output
+      - name: Replica set, fault injection and compression
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/integration.sh replica
+      - name: Election and secondary reads
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/integration.sh failover
+      - name: TLS and SCRAM
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/integration.sh tls

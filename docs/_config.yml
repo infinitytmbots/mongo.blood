@@ -1,0 +1,17 @@
+title: mongo
+description: A MongoDB client for Blood
+remote_theme: just-the-docs/just-the-docs@v0.12.0
+plugins: [jekyll-remote-theme, jekyll-seo-tag]
+url: https://infinitytmbots.github.io
+baseurl: /mongo.blood
+color_scheme: blood
+defaults:
+  - scope: { path: "" }
+    values: { layout: default }
+heading_anchors: true
+aux_links:
+  GitHub: https://github.com/infinitytmbots/mongo.blood
+  bson: https://infinitytmbots.github.io/bson.blood/
+callouts:
+  warning: { title: Warning, color: red }
+  note: { title: Note, color: grey-dk }

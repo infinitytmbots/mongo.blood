@@ -1,0 +1,65 @@
+/// DNS messages for `mongodb+srv://`, and which answers are trusted.
+namespace mongo.tests
+
+/// A real answer for `_mongodb._tcp.test1.test.build.10gen.cc`, with names compressed as servers do.
+priv fn srv_answer() -> Vec<u8> {
+    unhex("1234 8180 0001 0002 0000 0000"
+        .replace(" ", "")
+        .concat("085f6d6f6e676f6462045f7463700574657374310474657374056275696c6405313067656e02636300 0021 0001".replace(" ", ""))
+        .concat("c00c 0021 0001 0000012c 0025 000a 0001 6989 096c6f63616c686f73740474657374056275696c6405313067656e02636300".replace(" ", ""))
+        .concat("c00c 0021 0001 0000012c 000b 000a 0001 698a 026862 c020".replace(" ", "")))
+}
+
+test "a question has the bytes DNS expects" {
+    let q = mongo.internal.dns.question(0x1234, "a.bc", .Txt)?
+    assert hexed(q) == "123401000001000000000001" .concat("016102626300").concat("00100001").concat("00002904d0000000000000")
+}
+
+test "names that DNS can't carry are refused" {
+    for bad in ["", ".", "a..b", "x".repeat(64), "a.".repeat(130), "a b", "bücher.de"] { assert (try mongo.internal.dns.question(1, bad, .Srv)) is .Err(.Config(_)) }
+}
+
+test "SRV answers read back, compressed names included" {
+    let bytes = srv_answer()
+    let .Srv(records) = mongo.internal.dns.answer(0x1234, "_mongodb._tcp.test1.test.build.10gen.cc", .Srv, bytes)? else { assert false; return }
+    assert records[0] == mongo.Address { host: "localhost.test.build.10gen.cc", port: 27017 }
+    assert records.len() == 2 && records[1].port == 27018 && records[1].host.starts_with("hb.")
+}
+
+test "answers to other questions, errors and broken data are refused" {
+    let good = srv_answer()
+    assert (try mongo.internal.dns.answer(0x1235, "_mongodb._tcp.test1.test.build.10gen.cc", .Srv, good)) is .Err(_)
+    assert (try mongo.internal.dns.answer(0x1234, "_mongodb._tcp.test1.test.build.10gen.cc", .Txt, good)) is .Err(_)
+    let missing = good.clone()
+    missing[3] = 0x83u8
+    assert (try mongo.internal.dns.answer(0x1234, "_mongodb._tcp.test1.test.build.10gen.cc", .Srv, missing)) is .Err(.Config(_))
+    for n in 0..good.len() { assert (try mongo.internal.dns.answer(0x1234, "_mongodb._tcp.test1.test.build.10gen.cc", .Srv, good.view_of()[0..n])) is .Err(_) }
+    // A compressed name that points at itself.
+    let looped = unhex("1234818000010001000000000161000021000101610000210001000000000008000100016989c01e")
+    looped[looped.len() - 1] = (looped.len() - 2).to_u8()
+    assert (try mongo.internal.dns.answer(0x1234, "a", .Srv, looped)) is .Err(_)
+}
+
+test "hosts outside the name's own domain are refused" {
+    assert mongo.internal.dns.trusted_host("cluster0.abc.mongodb.net", "shard-0.abc.mongodb.net.") == .Some("shard-0.abc.mongodb.net")
+    assert mongo.internal.dns.trusted_host("Cluster0.ABC.mongodb.net", "Shard-0.abc.MongoDB.net") == .Some("shard-0.abc.mongodb.net")
+    assert mongo.internal.dns.trusted_host("mongodb.local", "a.mongodb.local") == .Some("a.mongodb.local")
+    for (name, host) in [
+        ("cluster0.abc.mongodb.net", "evil.com"), ("cluster0.abc.mongodb.net", "xabc.mongodb.net"), ("cluster0.abc.mongodb.net", "mongodb.net"),
+        ("mongodb.local", "mongodb.local"), ("a.example.com", "evil.com/.example.com"), ("a.example.com", "evil.com:80.example.com"), ("a.example.com", ".example.com"),
+    ] { assert mongo.internal.dns.trusted_host(name, host) == .None }
+}
+
+test "DNS binds the question and records to the requested name and class" {
+    let prefix = "12348180000100010000000001610000100001"
+    let direct = unhex(prefix.concat("c00c001000010000000000020178"))
+    assert (try mongo.internal.dns.answer(0x1234, "A", .Txt, direct)) is .Ok(_)
+    assert (try mongo.internal.dns.answer(0x1234, "b", .Txt, direct)) is .Err(_)
+    direct[18] = 3
+    assert (try mongo.internal.dns.answer(0x1234, "a", .Txt, direct)) is .Err(_)
+    let unrelated = unhex(prefix.concat("016200001000010000000000020178"))
+    assert (try mongo.internal.dns.answer(0x1234, "a", .Txt, unrelated)) is .Err(_)
+    let alias = unhex("12348180000100020000000001610000100001016200001000010000000000020178c00c00050001000000000003016200")
+    let .Txt(records) = mongo.internal.dns.answer(0x1234, "a", .Txt, alias)? else { assert false; return }
+    assert records == ["x"]
+}

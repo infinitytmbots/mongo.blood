@@ -1,0 +1,158 @@
+/// Results that arrive in batches.
+namespace mongo
+
+/// The documents a query found, fetched a batch at a time.
+///
+/// ```blood
+/// let cursor = users.find(bson.doc())?
+/// defer cursor.close()
+/// while cursor.next<User>()? is .Some(user) { greet(user) }
+/// ```
+pub linear struct Cursor {
+    priv client: view Client,
+    priv session: Option<view Session>,
+    priv own: Option<ServerSession>,
+    priv database: str,
+    priv collection: str,
+    /// The server that keeps the cursor. No other can continue it.
+    priv from: Address,
+    /// 0 once the server has nothing more.
+    priv id: i64,
+    /// The rest of the current batch, last document first.
+    priv batch: Vec<bson.Document>,
+    priv batch_size: u32,
+    priv timeout_ms: u64,
+    /// Where a change stream stands after the current batch.
+    priv token: Option<bson.Document>,
+}
+
+/// What a cursor starts with.
+priv struct Opened {
+    priv own: Option<ServerSession>,
+    priv from: Address,
+    priv first: Batch,
+}
+
+/// Runs a call that answers with a cursor.
+priv fn open(c: Client, session: Option<view Session>, call: Call) -> Opened from {} needs { Io } fails { Error } {
+    let own: Option<ServerSession> = .None
+    let got: Result<(Batch, Address), Error> = try {
+        let Answer { reply, from: server } = run(c, session, mut own, call)?
+        if call.need is .Write { internal.command.check_concern(reply)? }
+        .Ok((read_batch(move reply, "firstBatch")?, server))
+    } catch { e => .Err(e) }
+    match move got {
+        .Ok((first, server)) => Opened { own, from: server, first },
+        .Err(e) => {
+            return_session(c, own)
+            fail e
+        },
+    }
+}
+
+/// Runs a call that answers with a cursor over `collection`.
+priv fn query(c: Client, session: Option<view Session>, call: Call, collection: str, timeout_ms: u64, batch_size: u32) -> Cursor from { c, session } needs { Io } fails { Error } {
+    let Opened { own, from: server, first } = open(c, session, call)?
+    Cursor {
+        client: c,
+        session,
+        own,
+        database: call.database.clone(),
+        collection: collection.clone(),
+        from: server,
+        id: first.id,
+        batch: first.documents,
+        batch_size,
+        timeout_ms,
+        token: first.token,
+    }
+}
+
+priv struct Batch {
+    priv id: i64,
+    /// Last document first.
+    priv documents: Vec<bson.Document>,
+    priv token: Option<bson.Document>,
+}
+
+/// Reads a reply with a `cursor` field. Moves the documents out of it, because a batch can be
+/// megabytes.
+priv fn read_batch(move reply: bson.Document, field: str) -> Batch from {} fails { Error } {
+    let .Some(.Document(cursor)) = reply.remove("cursor") else { fail .Protocol("the reply has no cursor") }
+    let id = decode<i64>(cursor, "id")?
+    let .Some(.Array(items)) = cursor.remove(field) else { fail .Protocol("the reply has no ${field}") }
+    let batch: Vec<bson.Document> = Vec.with_capacity(items.len())
+    for item in move items {
+        let .Document(d) = move item else { fail .Protocol("a result isn't a document") }
+        batch.push(d)
+    }
+    batch.reverse()
+    let token: Option<bson.Document> = if cursor.contains("postBatchResumeToken") { .Some(decode<bson.Document>(cursor, "postBatchResumeToken")?) } else { .None }
+    Batch { id, documents: batch, token }
+}
+
+/// The next document as a `T`, or `.None` at the end. Ask for a [[bson.Document]] to get it as it is.
+pub fn Cursor.next<T: bson.Decode>(mut c: Cursor) -> Option<T> from {} needs { Io } fails { Error } {
+    while c.batch.is_empty() {
+        if c.id == 0 { return .None }
+        fetch(mut c, .None)?
+    }
+    let d = c.batch.pop() ?? bson.doc()
+    .Some(try { bson.Decode.from_bson<T>(.Document(d))? } catch { e => fail .Bson(e) })
+}
+
+/// Asks for the next batch. A cursor that fails is over. The server may hold back an empty answer
+/// for `wait_ms`, in case something turns up.
+priv fn fetch(mut c: Cursor, wait_ms: Option<u64>) needs { Io } fails { Error } {
+    let id = c.id
+    c.id = 0
+    let body = bson.doc().with("getMore", id).with("collection", c.collection)
+    if c.batch_size > 0 { body.insert("batchSize", c.batch_size) }
+    if wait_ms is .Some(ms) { body.insert("maxTimeMS", ms) }
+    let call = Call {
+        database: c.database.clone(),
+        body,
+        kind: .Other,
+        need: .Read(ReadPreference { mode: .PrimaryPreferred }),
+        to: .Some(c.from.clone()),
+        deadline: if wait_ms is .Some(ms) { deadline_after(std.u64.saturating_add(ms, if c.timeout_ms == 0 { ANSWER_MS } else { c.timeout_ms })) } else { call_deadline(c.timeout_ms) },
+    }
+    let next = read_batch(move run(c.client, c.session, mut c.own, call)?.reply, "nextBatch")?
+    c.id = next.id
+    c.batch = next.documents
+    c.token = next.token
+}
+
+/// Reads everything that is left into a list and closes the cursor.
+pub fn Cursor.all<T: bson.Decode>(move c: Cursor) -> Vec<T> from {} needs { Io } fails { Error } {
+    let out: Vec<T> = []
+    let read: Result<(), Error> = try {
+        while c.next<T>()? is .Some(item) { out.push(item) }
+        .Ok(())
+    } catch { e => .Err(e) }
+    c.close()
+    if read is .Err(e) { fail e }
+    out
+}
+
+/// Tells the server that the rest isn't needed.
+pub fn Cursor.close(move c: Cursor) needs { Io } {
+    let Cursor { client, session, own, database, collection, from: server, id, .. } = move c
+    if id != 0 {
+        let call = Call {
+            database,
+            body: bson.doc().with("killCursors", collection).with("cursors", bson.array([id])),
+            kind: .Other,
+            need: .Read(ReadPreference { mode: .PrimaryPreferred }),
+            to: .Some(server),
+            deadline: deadline_after(REFRESH_LIMIT_MS),
+        }
+        // If this fails, the server drops the cursor by itself after ten minutes.
+        run_quietly(client, session, mut own, call) ?? ()
+    }
+    return_session(client, own)
+}
+
+priv fn run_quietly(c: Client, session: Option<view Session>, mut own: Option<ServerSession>, call: Call) needs { Io } fails { Error } {
+    let _ = run(c, session, mut own, call)?
+}

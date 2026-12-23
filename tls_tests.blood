@@ -1,0 +1,36 @@
+/// A disposable server with SCRAM authentication and a certificate for localhost.
+namespace mongo.tests
+
+priv fn authenticated(config: mongo.Config) needs { mongo.Io } fails { mongo.Error } {
+    let client = mongo.Client.connect_with(config)?
+    defer client.close()
+    let c = client.collection("blood_audit", "tlsdata")
+    let id = c.insert_one(bson.doc().with("checked", true))?
+    if c.count_documents(bson.doc().with("_id", id))? != 1 { fail .Protocol("the inserted row was not found") }
+}
+
+test "authenticated TLS checks trust, host names and both SCRAM mechanisms" {
+    provide { std.sys.Host } {
+        let ca = std.sys.Env.var("MONGO_TEST_TLS_CA")
+        let secret = std.sys.Env.var("MONGO_TEST_TLS_PASSWORD")
+        assert (ca is .Some(_)) == (secret is .Some(_))
+        let (.Some(file), .Some(password)) = (ca, secret) else { return }
+        let config = mongo.Config {
+            hosts: [mongo.Address { host: "localhost", port: 37201 }],
+            tls: true,
+            tls_ca_file: file.clone(),
+            server_selection_timeout_ms: 5_000,
+        }
+        for mechanism in [mongo.Mechanism.ScramSha256, .ScramSha1] {
+            config.credentials = .Some(mongo.Credentials { username: "audit_local", password: password.clone(), mechanism: .Some(mechanism) })
+            authenticated(config)?
+        }
+        config.credentials = .Some(mongo.Credentials { username: "audit_local", password: "wrong" })
+        assert (try authenticated(config)) is .Err(.Auth(_))
+        config.hosts[0].host = "127.0.0.1"
+        assert (try authenticated(config)) is .Err(.Tls { .. })
+        config.hosts[0].host = "localhost"
+        config.tls_ca_file = ""
+        assert (try authenticated(config)) is .Err(.Tls { .. })
+    }
+}

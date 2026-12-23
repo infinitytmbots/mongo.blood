@@ -1,0 +1,163 @@
+/// MongoDB's official connection string tests.
+///
+/// They have their own license, so they aren't part of this package. To run them, clone
+/// https://github.com/mongodb/specifications and set `MONGODB_SPECS` to the clone's path. Without
+/// that, these tests do nothing.
+namespace mongo.tests
+
+/// Results of a spec run. Cases that need something this package says it doesn't support are
+/// counted, never silently passed.
+priv struct Tally {
+    priv cases: u64 = 0,
+    priv unsupported: Vec<str> = [],
+    priv failures: Vec<str> = [],
+}
+
+priv fn check(mut t: Tally, name: str, what: str, ok: bool) {
+    if !ok { t.failures.push("${name}: ${what}") }
+}
+
+priv fn report(t: Tally, what: str) {
+    for line in t.failures { let _ = dbg(line.clone()) }
+    let _ = dbg("${what}: ${t.cases} cases, ${t.unsupported.len()} need unsupported features, ${t.failures.len()} failures")
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    let .Some(found) = v.get_view(key) else { return "" }
+    found.as_str() ?? ""
+}
+
+priv fn flag_of(v: std.json.Value, key: str) -> bool {
+    let .Some(found) = v.get_view(key) else { return false }
+    found.as_bool() ?? false
+}
+
+priv fn items_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let .Some(list) = v.get_view(key) else { return [] }
+    [item.to_owned() for i in 0..list.len() if list.at_view(i) is .Some(item)]
+}
+
+/// Every test case in the JSON files of a folder of the specifications.
+priv fn spec_cases(root: str, folder: str) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let dir = "${root}/source/${folder}"
+    let out: Vec<(str, std.json.Value)> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if !entry.name.ends_with(".json") { continue }
+        for case in items_of(std.json.Value.parse(std.sys.Fs.read_text("${dir}/${entry.name}")?)?, "tests") {
+            out.push(("${entry.name} / ${text_of(case, "description")}", case.clone()))
+        }
+    }
+    out
+}
+
+/// What the parsed configuration has for a spec option, as JSON, or `.None` if it isn't one of
+/// the options this package reads.
+priv fn option_json(c: mongo.Config, name: str) -> Option<str> {
+    match std.text.lower(name) {
+        "appname" => .Some(std.json.encode(c.app_name)),
+        "replicaset" => .Some(std.json.encode(c.replica_set)),
+        "readconcernlevel" => .Some(std.json.encode(c.read_concern)),
+        "directconnection" => .Some("${c.direct}"),
+        "tls" => .Some("${c.tls}"),
+        "retrywrites" => .Some("${c.retry_writes}"),
+        "retryreads" => .Some("${c.retry_reads}"),
+        "connecttimeoutms" => .Some("${c.connect_timeout_ms}"),
+        "serverselectiontimeoutms" => .Some("${c.server_selection_timeout_ms}"),
+        "timeoutms" => .Some("${c.timeout_ms}"),
+        "heartbeatfrequencyms" => .Some("${c.heartbeat_ms}"),
+        "localthresholdms" => .Some("${c.local_threshold_ms}"),
+        "maxidletimems" => .Some("${c.max_idle_time_ms}"),
+        "maxpoolsize" => .Some("${c.max_pool_size}"),
+        "wtimeoutms" => .Some("${c.write_concern.timeout_ms}"),
+        "journal" => .Some("${c.write_concern.journal ?? false}"),
+        "w" => .Some(match c.write_concern.w {
+            .Some(.Nodes(n)) => "$n",
+            .Some(.Majority) => "\"majority\"",
+            .Some(.Tag(tag)) => std.json.encode(tag),
+            .None => "null",
+        }),
+        "readpreferencetags" => .Some("[${std.text.join([t.to_json() for t in c.read_preference.tag_sets], ",")}]"),
+        "readpreference" => .Some(match c.read_preference.mode {
+            .Primary => "\"primary\"",
+            .PrimaryPreferred => "\"primaryPreferred\"",
+            .Secondary => "\"secondary\"",
+            .SecondaryPreferred => "\"secondaryPreferred\"",
+            .Nearest => "\"nearest\"",
+        }),
+        _ => .None,
+    }
+}
+
+priv fn check_case(mut t: Tally, name: str, case: std.json.Value) {
+    t.cases += 1
+    let parsed = try mongo.Config.from_url(text_of(case, "uri"))
+    if parsed is .Err(.Unsupported(what)) { t.unsupported.push("${name}: $what"); return }
+    if !flag_of(case, "valid") { check(mut t, name, "should be refused", parsed is .Err(_)); return }
+    let .Ok(c) = parsed else { check(mut t, name, "should be accepted: ${text_of(case, "uri")}", false); return }
+    if flag_of(case, "warning") { check(mut t, name, "should warn", !c.warnings.is_empty()) }
+    let hosts = items_of(case, "hosts")
+    if !hosts.is_empty() && c.srv_name.is_empty() {
+        let same = hosts.len() == c.hosts.len()
+        for i in 0..hosts.len() {
+            if !same { break }
+            let want = std.text.lower(text_of(hosts[i], "host"))
+            let port = if hosts[i].get_view("port") is .Some(p) { p.as_i64() ?? 27017 } else { 27017 }
+            same = c.hosts[i].host == want && c.hosts[i].port.to_i64() == port
+        }
+        check(mut t, name, "hosts", same)
+    }
+    if case.get_view("auth") is .Some(auth) {
+        if auth.is_object() {
+            let (name_want, pass_want) = (text_of(auth.to_owned(), "username"), text_of(auth.to_owned(), "password"))
+            let ok = if c.credentials is .Some(login) { login.username == name_want && login.password == pass_want } else { name_want.is_empty() }
+            check(mut t, name, "login", ok)
+            check(mut t, name, "database", text_of(auth.to_owned(), "db") == c.database)
+        }
+    }
+    let .Some(options) = case.get_view("options") else { return }
+    if options is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key: str = keys[i]
+            let .Some(want) = options.get_view(key) else { continue }
+            if option_json(c, key) is .Some(got) { check(mut t, name, "option ${key} is ${got}", got == want.to_owned().encode()) }
+        }
+    }
+}
+
+test "official connection string tests (set MONGODB_SPECS to run)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = Tally {}
+        let root = std.sys.Env.var("MONGODB_SPECS")
+        if root is .Some(path) {
+            for (name, case) in spec_cases(path, "connection-string/tests")? {
+                if !name.starts_with("credential-disclosure") { check_case(mut t, name, case) }
+            }
+            for (name, case) in spec_cases(path, "uri-options/tests")? { check_case(mut t, name, case) }
+            report(t, "connection strings")
+        }
+        assert t.failures.is_empty()
+        assert root is .None || t.cases >= 150
+    }
+}
+
+test "official credential disclosure tests (set MONGODB_SPECS to run)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = Tally {}
+        let root = std.sys.Env.var("MONGODB_SPECS")
+        if root is .Some(path) {
+            for (name, case) in spec_cases(path, "connection-string/tests")? {
+                if !name.starts_with("credential-disclosure") { continue }
+                t.cases += 1
+                let said = match (try mongo.Config.from_url(text_of(case, "uri"))) {
+                    .Ok(c) => "$c ${std.text.join(c.warnings, " ")}",
+                    .Err(e) => "$e",
+                }
+                let lower = std.text.lower(said)
+                check(mut t, name, said, !lower.contains("sentinel") && !lower.contains("testuser") && !lower.contains("%53"))
+            }
+            report(t, "credential disclosure")
+        }
+        assert t.failures.is_empty()
+        assert root is .None || t.cases >= 100
+    }
+}

@@ -1,0 +1,109 @@
+/// Everything that reads data from the network or the user, fed with generated and damaged input.
+namespace mongo.tests
+
+priv fn some_of(mut random: std.Tape, pieces: Vec<str>, most: u64) -> str {
+    let out = ""
+    for _ in 0..random.pick(most) { out.push(pieces[random.pick(pieces.len())]) }
+    out
+}
+
+fn damage(mut random: std.Tape, mut bytes: Vec<u8>) {
+    for _ in 0..random.pick(4) + 1 {
+        if bytes.is_empty() { return }
+        let at = random.pick(bytes.len())
+        match random.pick(4) {
+            0 => bytes.truncate(at),
+            1 => bytes.push(random.draw<u8>()),
+            2 => { bytes[at] = random.pick(8).to_u8() },
+            _ => { bytes[at] = random.draw<u8>() },
+        }
+    }
+}
+
+test "a damaged DNS answer is refused or read, never a trap" (seed: u64, mut random: std.Tape) {
+    let bytes = srv_answer()
+    damage(mut random, mut bytes)
+    let kind: mongo.internal.dns.RecordType = if random.pick(4) == 0 { .Txt } else { .Srv }
+    let read = try mongo.internal.dns.answer(0x1234, "_mongodb._tcp.test1.test.build.10gen.cc", kind, bytes)
+    assert read is .Ok(_) || read is .Err(.Config(_))
+}
+
+test "a connection string is refused or read, and never quoted" (seed: u64, mut random: std.Tape) {
+    let text = some_of(mut random, [
+        "mongodb://", "mongodb+srv://", "SECRET", ":", "@", "/", "?", "&", "=", ",", "%", "%41", "[::1]", "h", "27017", "99999", ".", "w=", "tls=", "true", "-1",
+        "replicaSet=", "readPreferenceTags=", "authMechanism=", "SCRAM-SHA-256", "maxPoolSize=", "18446744073709551616", "é", " ", "\0",
+    ], 14)
+    let url = if random.pick(3) == 0 { text } else { "mongodb://u:SECRET@h/".concat(text) }
+    let said = match (try mongo.Config.from_url(url)) {
+        .Ok(c) => std.text.join(c.warnings, " "),
+        .Err(e) => "$e",
+    }
+    assert !said.contains("SECRET")
+}
+
+test "a login survives anything the server says" (seed: u64, mut random: std.Tape) {
+    let (login, _) = mongo.internal.scram.Login.start(.ScramSha1, "user", "pencil", "abc")?
+    // No valid iteration count among the pieces, so no time goes into real hashing.
+    let first = some_of(mut random, ["r=", "abc", "abcd", ",", "s=", "QQ==", "=", "i=", "1", "-", "x", "e=", "v=", "é"], 12)
+    assert (try login.respond(first)) is .Err(.Auth(_))
+    assert (try login.verify(first)) is .Err(.Auth(_))
+}
+
+test "a hello reply can hold anything" (seed: u64, mut random: std.Tape) {
+    let keys = [
+        "ok", "setName", "isWritablePrimary", "secondary", "hosts", "me", "maxWireVersion", "minWireVersion", "maxBsonObjectSize", "maxMessageSizeBytes",
+        "maxWriteBatchSize", "logicalSessionTimeoutMinutes", "topologyVersion", "electionId", "setVersion", "msg", "tags", "arbiterOnly", "hidden",
+    ]
+    let t = mongo.internal.topology.Topology.new(config("mongodb://a,b/")?)
+    for _ in 0..random.pick(5) + 1 {
+        let hello = bson.doc().with("ok", 1i32)
+        for key in keys {
+            let value: bson.Value = match random.pick(9) {
+                0 => .Int32(random.pick(30).to_i32() - 2),
+                1 => .Int64(std.i64.MIN),
+                2 => .Double(std.f64.NAN),
+                3 => .Str("rs"),
+                4 => .Array([.Str("a:27017"), .Str("c:1"), .Str("::"), .Null]),
+                5 => .Bool(true),
+                6 => .Document(bson.doc().with("processId", bson.ObjectId.ZERO).with("counter", 3i64)),
+                7 => .ObjectId(bson.ObjectId.ZERO),
+                _ => continue,
+            }
+            hello.insert_value(key, value)
+        }
+        t.update(mongo.internal.topology.Server.from_hello(at(if random.pick(2) == 0 { "a" } else { "b" }), hello))
+        assert t.select(.Write, 15).len() <= t.servers().len()
+        assert t.servers().len() <= 4
+    }
+}
+
+namespace mongo.internal.wire
+
+test "damaged message sections are refused or read, never a trap" (seed: u64, mut random: std.Tape) {
+    let out = std.bytes.Bytes.new()
+    let docs: Vec<Vec<u8>> = [bson.doc().with("a", 1i32).to_bytes()?, bson.doc().to_bytes()?]
+    let body = bson.doc().with("ok", 1i32).with("cursor", bson.doc().with("id", 5i64).with("firstBatch", bson.array([bson.doc()])))
+    write_message(mut out, 1, 0, body, if random.pick(2) == 0 { .Some(Sequence { name: "documents", docs }) } else { .None })?
+    let bytes = out.view_range(HEADER_LEN + 4, out.len()).to_vec()
+    assert read_sections(bytes)?.get<i32>("ok")? == 1
+    mongo.tests.damage(mut random, mut bytes)
+    let read = try read_sections(bytes)
+    assert read is .Ok(_) || read is .Err(.Protocol(_))
+}
+
+test "a damaged compressed message is refused or read, never a trap" (seed: u64, mut random: std.Tape) {
+    let out = std.bytes.Bytes.new()
+    write_message(mut out, 1, 0, bson.doc().with("ok", 1i32).with("text", "again and ".repeat(random.pick(40))), .None)?
+    let way: mongo.Compressor = match random.pick(3) {
+        0 => .Snappy,
+        1 => .Zlib,
+        _ => .Zstd,
+    }
+    let bytes = compress(out, way, random.pick(10).to_u8())?
+    assert read_message(bytes, .Some(way))?.body.get<i32>("ok")? == 1
+    mongo.tests.damage(mut random, mut bytes)
+    // A damaged length would hide the rest, so it is put right.
+    if bytes.len() >= 4 { bytes.put_u32_le(0, bytes.len().to_u32()) }
+    let read = try read_message(bytes, .Some(way))
+    assert read is .Ok(_) || read is .Err(.Protocol(_))
+}

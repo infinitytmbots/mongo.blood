@@ -1,0 +1,208 @@
+/// One connection against a scripted server on Blood's simulated network.
+namespace mongo
+
+priv fn sim_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    let server = try { std.sys.Net.accept(listener)? } catch {
+        e => {
+            std.sys.Net.close_quiet(move client)
+            fail e
+        },
+    }
+    (client, server)
+}
+
+/// The bytes of a reply to request `id`.
+priv fn reply_bytes(id: u32, body: bson.Document) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    internal.wire.write_message(mut out, 1000 + id, 0, body, .None)?
+    out.put_u32_le(8, id)
+    out.into_vec()
+}
+
+priv fn hello_reply() -> bson.Document { bson.doc().with("ok", 1i32).with("isWritablePrimary", true).with("maxWireVersion", 21i32) }
+
+priv fn here() -> Address { Address { host: "sim", port: 1 } }
+
+priv fn plain_config() -> Config { Config { hosts: [here()] } }
+
+/// Everything the client sent so far, message by message.
+priv fn requests(server: std.os.Fd) -> Vec<bson.Document> needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Net.readable(server)? > 0 { let _ = std.sys.Net.recv_upto(server, mut bytes, 65_536)? }
+    let out: Vec<bson.Document> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = at + std.bytes.load_u32_le(bytes, at).to_u64()
+        out.push(internal.wire.read_message(bytes.view_range(at, end))?.body.clone())
+        at = end
+    }
+    out
+}
+
+/// A connection past its handshake, and the server's end of it.
+priv fn connected(config: Config) -> (Conn, std.os.Fd)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    let hello = reply_bytes(1, hello_reply())?
+    let (client, server) = sim_pair()?
+    errdefer std.sys.Net.close_quiet(move server)
+    let link = link_from_fd(here(), move client, .None, NO_DEADLINE)?
+    std.sys.Net.send(server, hello) ?? ()
+    (start_conn(move link, config, 0, NO_DEADLINE)?, server)
+}
+
+test "a connection says hello, then sends commands and reads replies" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let (conn, server) = connected(Config { app_name: "till", ..plain_config() })?
+        defer std.sys.Net.close_quiet(move server)
+        defer close_conn(move conn)
+        assert conn.about.kind == .Standalone && conn.about.max_wire == 21
+        std.sys.Net.send(server, reply_bytes(2, bson.doc().with("ok", 1i32).with("n", 5i32))?)?
+        assert conn_call(mut conn, "app", bson.doc().with("count", "c"), .None, NO_DEADLINE)?.get<i32>("n")? == 5
+        let sent = requests(server)?
+        assert sent.len() == 2
+        assert sent[0].get<i32>("isMaster")? == 1 && sent[0].get<bool>("helloOk")? && sent[0].get<str>(r"$db")? == "admin"
+        assert sent[0].get<bson.Document>("client")?.get<bson.Document>("application")?.get<str>("name")? == "till"
+        assert !sent[0].contains("saslSupportedMechs")
+        assert sent[1].to_json() == r#"{"count":"c","$db":"app"}"#
+        assert conn_is_clean(conn)
+    }
+}
+
+/// Sends `bytes` as the answer to a command, and returns the error it causes.
+priv fn answer_with(bytes: Vec<u8>, hang_up: bool) -> (str, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    let (conn, server) = connected(plain_config())?
+    defer close_conn(move conn)
+    std.sys.Net.send(server, bytes) ?? ()
+    if hang_up { std.sys.Net.shutdown_write(server) ?? () }
+    let got = try conn_call(mut conn, "app", bson.doc().with("ping", 1i32), .None, deadline_after(50))
+    std.sys.Net.close_quiet(move server)
+    (if got is .Err(e) { "$e" } else { "ok" }, conn_is_clean(conn))
+}
+
+test "a connection that fails in the middle of a message is never used again" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let good = reply_bytes(2, bson.doc().with("ok", 1i32))?
+        assert answer_with(good, false)? == ("ok", true)
+        assert answer_with(good.view_of()[0..20].to_vec(), true)? == ("sim:1: the server closed the connection", false)
+        assert answer_with([], true)? == ("sim:1: the server closed the connection", false)
+        assert answer_with(good.view_of()[0..20].to_vec(), false)? == ("timed out waiting for sim:1 to answer", false)
+        // An answer to another request, two answers at once, a message no server would send.
+        assert answer_with(reply_bytes(3, bson.doc())?, false)? == ("unexpected data from MongoDB: the reply is for another request", false)
+        let twice = good.clone()
+        twice.push_bytes(good)
+        assert answer_with(twice, false)? == ("ok", false)
+        let huge: Vec<u8> = []
+        for n in [0x7fff_ffffu32, 0, 2, 2013] { huge.push_u32_le(n) }
+        assert answer_with(huge, false)? == ("unexpected data from MongoDB: the message length 2147483647 is out of range", false)
+    }
+}
+
+test "a command that can't be encoded leaves the connection usable" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let (conn, server) = connected(plain_config())?
+        defer std.sys.Net.close_quiet(move server)
+        defer close_conn(move conn)
+        assert (try conn_call(mut conn, "app", bson.doc().with("a\0b", 1i32), .None, NO_DEADLINE)) is .Err(.Bson(_))
+        assert conn_is_clean(conn)
+        std.sys.Net.send(server, reply_bytes(2, bson.doc().with("ok", 1i32))?)?
+        assert (try conn_call(mut conn, "app", bson.doc().with("ping", 1i32), .None, NO_DEADLINE)) is .Ok(_)
+    }
+}
+
+/// Logs in against a server that sends `replies` after its hello.
+priv fn login_with(hello: bson.Document, replies: Vec<bson.Document>) -> (str, Vec<bson.Document>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error, std.sys.IoError } {
+    let script = reply_bytes(1, hello)?
+    for i in 0..replies.len() { script.push_bytes(reply_bytes((i + 2).to_u32(), replies[i])?) }
+    let config = Config { credentials: .Some(Credentials { username: "ada", password: "hunter2" }), ..plain_config() }
+    let (client, server) = sim_pair()?
+    errdefer std.sys.Net.close_quiet(move server)
+    let link = link_from_fd(here(), move client, .None, NO_DEADLINE)?
+    std.sys.Net.send(server, script) ?? ()
+    let started: Result<(), Error> = try { close_conn(move start_conn(move link, config, 0, deadline_after(50))?); .Ok(()) } catch { e => .Err(e) }
+    let said = if started is .Err(e) { "$e" } else { "logged in" }
+    let sent = requests(server)?
+    std.sys.Net.close_quiet(move server)
+    (said, sent)
+}
+
+test "login picks the strongest mechanism the server offers and never sends the password" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let both = hello_reply().with("saslSupportedMechs", bson.array(["SCRAM-SHA-1", "SCRAM-SHA-256"]))
+        let refused = bson.doc().with("ok", 0i32).with("code", 18i32).with("codeName", "AuthenticationFailed").with("errmsg", "Authentication failed for user ada.")
+        let (said, sent) = login_with(both, [refused.clone()])?
+        assert said == "MongoDB login failed: authentication refused (code 18)"
+        assert sent[0].get<str>("saslSupportedMechs")? == "admin.ada"
+        assert sent[1].get<str>("mechanism")? == "SCRAM-SHA-256" && sent[1].get<str>(r"$db")? == "admin"
+        for d in sent { assert !d.to_json().contains("hunter2") }
+        let (_, old) = login_with(hello_reply(), [refused])?
+        assert old[1].get<str>("mechanism")? == "SCRAM-SHA-1"
+    }
+}
+
+test "before login, a huge reply is refused" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let big = hello_reply().with("padding", "x".repeat(1_100_000))
+        assert login_with(big, [])?.0.contains("is out of range")
+    }
+}
+
+test "a server that skips the proof isn't trusted" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let done = bson.doc().with("ok", 1i32).with("done", true).with("conversationId", 1i32).with("payload", bson.Binary.new([]))
+        assert login_with(hello_reply(), [done])?.0 == "MongoDB login failed: the server's first SCRAM message is malformed"
+        assert login_with(hello_reply(), [bson.doc().with("ok", 1i32)])?.0 == "MongoDB login failed: the server's reply has no payload"
+    }
+}
+
+test "commands are compressed once both sides agree, but logins never are" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let hello = reply_bytes(1, hello_reply().with("compression", bson.array(["zlib", "zstd"])))?
+        let (client, server) = sim_pair()?
+        defer std.sys.Net.close_quiet(move server)
+        let link = link_from_fd(here(), move client, .None, NO_DEADLINE)?
+        std.sys.Net.send(server, hello) ?? ()
+        let conn = start_conn(move link, Config { compressors: [.Snappy, .Zstd, .Zlib], ..plain_config() }, 0, NO_DEADLINE)?
+        defer close_conn(move conn)
+        assert conn.compressor == .Some(.Zstd)
+        assert requests(server)?[0].get<Vec<str>>("compression")? == ["snappy", "zstd", "zlib"]
+
+        std.sys.Net.send(server, internal.wire.compress(reply_bytes(2, bson.doc().with("ok", 1i32))?, .Zstd, 6)?)?
+        assert conn_call(mut conn, "app", bson.doc().with("ping", 1i32), .None, NO_DEADLINE)?.get<i32>("ok")? == 1
+        assert opcode_sent(server)? == internal.wire.OP_COMPRESSED
+        for secret in ["saslStart", "saslContinue", "createUser", "updateUser", "hello"] {
+            std.sys.Net.send(server, reply_bytes(conn.last_id + 1, bson.doc().with("ok", 1i32))?)?
+            let _ = conn_call(mut conn, "admin", bson.doc().with(secret, 1i32), .None, NO_DEADLINE)?
+            assert opcode_sent(server)? == internal.wire.OP_MSG
+        }
+    }
+}
+
+priv fn opcode_sent(server: std.os.Fd) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Net.readable(server)? > 0 { let _ = std.sys.Net.recv_upto(server, mut bytes, 65_536)? }
+    std.bytes.load_i32_le(bytes, 12)
+}
+
+test "legacy handshake switches to hello only after negotiation" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        for modern in [false, true] {
+            let greeting = reply_bytes(1, hello_reply().with("helloOk", modern))?
+            let (client, server) = sim_pair()?
+            defer std.sys.Net.close_quiet(move server)
+            let link = link_from_fd(here(), move client, .None, NO_DEADLINE)?
+            try { std.sys.Net.send(server, greeting)? } catch { e => { close_link(move link); fail e } }
+            let conn = start_conn(move link, plain_config(), 0, NO_DEADLINE)?
+            defer close_conn(move conn)
+            std.sys.Net.send(server, reply_bytes(2, hello_reply())?)?
+            let _ = conn_hello(mut conn, plain_config(), NO_DEADLINE)?
+            let sent = requests(server)?
+            assert sent[0].contains("isMaster") && sent[1].contains("hello") == modern
+            assert sent[1].contains("isMaster") != modern && !sent[1].contains("client")
+        }
+    }
+}

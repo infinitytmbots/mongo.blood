@@ -1,0 +1,76 @@
+/// SCRAM login, checked against the conversations in MongoDB's specification and the RFCs.
+namespace mongo.tests
+
+priv const NONCE_1: str = "fyko+d2lbbFgONRv9qkxdawL"
+priv const FIRST_1: str = "r=fyko+d2lbbFgONRv9qkxdawLHo+Vgk7qvUOKUwuWLIWg4l/9SraGMHEE,s=rQ9ZY3MntBeuP3E1TDVC4w==,i=10000"
+priv const NONCE_256: str = "rOprNGfwEbeRWgbNEkqO"
+priv const FIRST_256: str = r"r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+
+test "SCRAM-SHA-1 matches the conversation in MongoDB's specification" {
+    let (login, first) = mongo.internal.scram.Login.start(.ScramSha1, "user", "pencil", NONCE_1)?
+    assert first == "n,,n=user,r=fyko+d2lbbFgONRv9qkxdawL"
+    assert login.respond(FIRST_1)? == "c=biws,r=fyko+d2lbbFgONRv9qkxdawLHo+Vgk7qvUOKUwuWLIWg4l/9SraGMHEE,p=MC2T8BvbmWRckDw8oWl5IVghwCY="
+    login.verify("v=UMWeI25JD1yNYZRMpZ4VHvhZ9e0=")?
+}
+
+test "SCRAM-SHA-256 matches the conversation in RFC 7677" {
+    let (login, first) = mongo.internal.scram.Login.start(.ScramSha256, "user", "pencil", NONCE_256)?
+    assert first == "n,,n=user,r=rOprNGfwEbeRWgbNEkqO"
+    assert login.respond(FIRST_256)? == r"c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    login.verify("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")?
+}
+
+test "names with commas and equals signs are escaped" {
+    let (_, first) = mongo.internal.scram.Login.start(.ScramSha256, "a,b=c", "pw", "abc")?
+    assert first == "n,,n=a=2Cb=3Dc,r=abc"
+}
+
+priv fn answer(first: str) -> Result<str, mongo.Error> {
+    let (login, _) = (try mongo.internal.scram.Login.start(.ScramSha256, "user", "pencil", "abc")).ok() ?? return .Err(.Auth("start"))
+    try login.respond(first)
+}
+
+test "a server that isn't playing by the rules is refused" {
+    let bad: Vec<str> = [
+        "", "r=abcdef", "s=QQ==,r=abcdef,i=4096", "r=abc,s=QQ==,i=4096", "r=xyzdef,s=QQ==,i=4096", "r=abcdef,s=!!,i=4096", "r=abcdef,s=,i=4096",
+        "r=abcdef,s=QQ==,i=4095", "r=abcdef,s=QQ==,i=0", "r=abcdef,s=QQ==,i=-5", "r=abcdef,s=QQ==,i=99999999999", "r=abcdef,s=QQ==,i=10000001", "r=abcdef,s=QQ==,i=4096x",
+        "m=ext,r=abcdef,s=QQ==,i=4096", "e=other-error",
+    ]
+    for first in bad { assert answer(first) is .Err(.Auth(_)) }
+    assert answer("r=abcdef,s=QQ==,i=4096") is .Ok(_)
+    assert answer("r=abcdef,s=QQ==,i=4096,x=extension") is .Ok(_)
+}
+
+test "a server that doesn't know the password is refused" {
+    let bad: Vec<str> = ["", "v=", "v=AAAA", "e=invalid-proof", "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G5=", "x=1"]
+    for last in bad {
+        let (login, _) = mongo.internal.scram.Login.start(.ScramSha256, "user", "pencil", NONCE_256)?
+        let _ = login.respond(FIRST_256)?
+        assert (try login.verify(last)) is .Err(.Auth(_))
+    }
+    let (early, _) = mongo.internal.scram.Login.start(.ScramSha256, "user", "pencil", NONCE_256)?
+    assert (try early.verify("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")) is .Err(.Auth(_))
+}
+
+test "a printed login hides the password" {
+    let (login, _) = mongo.internal.scram.Login.start(.ScramSha256, "user", "pencil", "abc")?
+    assert !"$login".contains("pencil")
+}
+
+test "MD5 matches RFC 1321" {
+    let cases: Vec<(str, str)> = [
+        ("", "d41d8cd98f00b204e9800998ecf8427e"), ("a", "0cc175b9c0f1b6a831c399e269772661"), ("abc", "900150983cd24fb0d6963f7d28e17f72"),
+        ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+        ("12345678901234567890123456789012345678901234567890123456789012345678901234567890", "57edf4a22be3c955ac49da2e2107b67a"),
+        ("1234567890123456789012345678901234567890123456789012345", "c9ccf168914a1bcfc3229f1948e67da0"),
+        ("12345678901234567890123456789012345678901234567890123456", "49f193adce178490e34d1b3a4ec0064c"),
+    ]
+    for (text, want) in cases { assert std.enc.hex_str(mongo.internal.scram.md5(text)) == want }
+}
+
+test "SHA-256 never derives credentials from unprepared passwords" {
+    for password in ["café", "tea\t", "x\u{7f}"] {
+        assert (try mongo.internal.scram.Login.start(.ScramSha256, "user", password, "abc")) is .Err(.Auth(_))
+    }
+    assert (try mongo.internal.scram.Login.start(.ScramSha256, "café", "printable ~", "abc")) is .Ok(_)
+}
