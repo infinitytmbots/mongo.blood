@@ -107,3 +107,24 @@ test "a damaged compressed message is refused or read, never a trap" (seed: u64,
     let read = try read_message(bytes, .Some(way))
     assert read is .Ok(_) || read is .Err(.Protocol(_))
 }
+
+test "results left in their bytes are the ones a full read gives" (seed: u64, mut random: std.Tape) {
+    let items = [bson.doc().with("i", i.to_i32()).with("text", "x".repeat(random.pick(30))) for i in 0..random.pick(5)]
+    let out = std.bytes.Bytes.new()
+    let field = if random.pick(2) == 0 { "firstBatch" } else { "nextBatch" }
+    let cursor = bson.doc().with("id", 5i64).with(field, items)
+    write_message(mut out, 1, 0, bson.doc().with("cursor", cursor).with("ok", 1i32), .None)?
+    let lifted = read_message(out, .None, true)?
+    let .Some(batch) = lifted.batch else { assert false; return }
+    assert batch.field == field
+    let raw = bson.RawDocument.new(batch.bytes)?
+    for i in 0..items.len() {
+        let .Some(item) = raw.get("$i")? else { assert false; return }
+        assert item.to_value()? == .Document(items[i].clone())
+    }
+    let bytes = out.view_range(0, out.len()).to_vec()
+    mongo.tests.damage(mut random, mut bytes)
+    if bytes.len() >= 4 { bytes.put_u32_le(0, bytes.len().to_u32()) }
+    let read = try read_message(bytes, .None, true)
+    assert read is .Ok(_) || read is .Err(.Protocol(_))
+}

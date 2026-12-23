@@ -135,8 +135,10 @@ test "an acknowledged write requires counts, well formed errors and valid positi
 }
 
 test "a change stream cannot silently lose a malformed post-batch checkpoint" {
-    let cursor = bson.doc().with("id", 0i64).with("firstBatch", bson.array([bson.doc()])).with("postBatchResumeToken", 1i32)
-    assert (try read_batch(bson.doc().with("cursor", cursor), "firstBatch")) is .Err(.Protocol(_))
+    let cursor = bson.doc().with("id", 0i64).with("postBatchResumeToken", 1i32)
+    let batch = internal.wire.RawBatch { field: "firstBatch", bytes: bson.doc().to_bytes()? }
+    let answer = Answer { reply: bson.doc().with("cursor", cursor), batch: .Some(batch), from: Address { host: "a" } }
+    assert (try read_batch(move answer, "firstBatch")) is .Err(.Protocol(_))
 }
 
 test "uncertain commit errors retain server information and are distinct from invalid concerns" {

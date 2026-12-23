@@ -94,6 +94,27 @@ test "live: a cursor fetches batches, stops early, and reads into structs" {
     }
 }
 
+test "live: results can be read in place, across batches" {
+    provide { std.sys.Host } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        let numbers = client.collection(TEST_DB, "in_place")
+        numbers.drop()?
+        numbers.insert_many([bson.doc().with("_id", i.to_i32()).with("pad", "x".repeat(200)) for i in 0u64..250].view_of())?
+        let cursor = numbers.find(bson.doc(), mongo.FindOptions { sort: bson.doc().with("_id", 1i32), batch_size: 40 })?
+        defer cursor.close()
+        let (n, sum): (u64, i64) = (0, 0)
+        while cursor.advance()? {
+            let d = cursor.current()?
+            d.validate()?
+            if d.get("_id")? is .Some(id) { sum += id.as_i64() ?? 0 }
+            n += 1
+        }
+        assert n == 250 && sum == 31_125
+        numbers.drop()?
+    }
+}
+
 test "live: errors say what failed, and unique indexes hold" {
     provide { std.sys.Host } {
         let .Some(client) = move live()? else { return }
@@ -642,11 +663,13 @@ test "live: faults" {
         let slow = client.collection(TEST_DB, "deadline")
         slow.drop()?
         // Ordered insert and delete occupy separate commands. Each would fit a fresh budget.
-        sabotage(client, APP, 2, ["insert", "delete"], bson.doc().with("blockConnection", true).with("blockTimeMS", 300i32))?
-        slow.options.timeout_ms = .Some(450)
+        sabotage(client, APP, 2, ["insert", "delete"], bson.doc().with("blockConnection", true).with("blockTimeMS", 600i32))?
+        slow.options.timeout_ms = .Some(1_000)
         let result = try slow.bulk_write([.Insert(bson.doc()), .DeleteOne { filter: bson.doc() }])
         let error = failure_of(result)
-        assert error is .Timeout { .. } || error.code() == .Some(50)
+        // The insert is known to have gone through. The delete isn't.
+        let .Write(partial) = error.clone() else { assert false; return }
+        assert partial.result.inserted == 1 && partial.interrupted is .Some(_) && error.is_outcome_unknown()
         behave(client)?
         slow.options.timeout_ms = .None
         slow.drop()?

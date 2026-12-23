@@ -41,7 +41,7 @@ pub fn Database.collection_names(d: Database) -> Vec<str> from {} needs { Io } f
         retry: true,
         deadline: call_deadline(d.client.config.timeout_ms),
     }
-    let list = query(d.client, d.session, call, r"$cmd.listCollections", d.client.config.timeout_ms, 0)?
+    let list = query(d.client, d.session, move call, r"$cmd.listCollections", d.client.config.timeout_ms, 0)?
     [item.get<str>("name") ?? "" for item in list.all<bson.Document>()?]
 }
 

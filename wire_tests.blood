@@ -135,3 +135,17 @@ test "a small message can't unpack into a huge one" {
         }
     }
 }
+
+test "a batch of results can stay in its bytes" {
+    let out = std.bytes.Bytes.new()
+    let batch = bson.array([bson.doc().with("a", 1i32), bson.doc().with("a", 2i32)])
+    let cursor = bson.doc().with("firstBatch", batch).with("id", 7i64).with("ns", "app.c")
+    mongo.internal.wire.write_message(mut out, 1, 0, bson.doc().with("cursor", cursor).with("ok", 1.0f64), .None)?
+    let message = mongo.internal.wire.read_message(out, .None, true)?
+    assert message.body.to_json() == r#"{"cursor":{"id":7,"ns":"app.c"},"ok":1.0}"#
+    let .Some(raw) = message.batch else { assert false; return }
+    assert raw.field == "firstBatch" && bson.RawDocument.new(raw.bytes)?.get("1")?.is_some()
+    // Without being asked, everything is read as usual.
+    let whole = mongo.internal.wire.read_message(out)?
+    assert whole.batch is .None && whole.body.get<bson.Document>("cursor")?.contains("firstBatch")
+}

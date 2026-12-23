@@ -123,25 +123,35 @@ priv fn decompress(bytes: [u8], agreed: Option<mongo.Compressor>) -> Vec<u8> fai
     out
 }
 
+/// A cursor field left in its BSON array encoding.
+pub struct RawBatch {
+    pub field: str,
+    pub bytes: Vec<u8>,
+}
+
 /// A message read back.
 pub struct Message {
     pub header: Header,
     /// The body, with any document sequences added as arrays.
     pub body: bson.Document,
     pub more_to_come: bool,
+    /// The results of a query, as the bytes of a BSON array, if they were asked for that way.
+    pub batch: Option<RawBatch> = .None,
 }
 
 priv const LIMITS: bson.DecodeOptions = bson.DecodeOptions { max_bytes: MAX_MESSAGE_LEN, max_values: 5_000_000 }
 
 /// Reads one whole message, header included. It may be compressed only as `agreed`.
-pub fn read_message(bytes: [u8], agreed: Option<mongo.Compressor> = .None) -> Message fails { mongo.Error } {
+///
+/// With `lift`, the results in a `cursor` field aren't read, but handed over in `batch`.
+pub fn read_message(bytes: [u8], agreed: Option<mongo.Compressor> = .None, lift: bool = false) -> Message fails { mongo.Error } {
     let header = Header.parse(bytes, MAX_MESSAGE_LEN)?
     if header.length != bytes.len() { fail .Protocol("the message length doesn't match its bytes") }
-    if header.op_code == OP_COMPRESSED { return read_plain(decompress(bytes, agreed)?)? }
-    read_plain(bytes)?
+    if header.op_code == OP_COMPRESSED { return read_plain(decompress(bytes, agreed)?, lift)? }
+    read_plain(bytes, lift)?
 }
 
-priv fn read_plain(bytes: [u8]) -> Message fails { mongo.Error } {
+priv fn read_plain(bytes: [u8], lift: bool) -> Message fails { mongo.Error } {
     let header = Header.parse(bytes, MAX_MESSAGE_LEN)?
     if header.op_code != OP_MSG { fail .Protocol("unexpected opcode ${header.op_code}") }
     if bytes.len() < HEADER_LEN + 4 { fail .Protocol("the message has no flags") }
@@ -154,7 +164,39 @@ priv fn read_plain(bytes: [u8]) -> Message fails { mongo.Error } {
         end -= 4
         if std.hash.crc32c(bytes[0..end]) != std.bytes.load_u32_le(bytes, end) { fail .Protocol("the message checksum doesn't match") }
     }
-    Message { header, body: read_sections(bytes[HEADER_LEN + 4..end])?, more_to_come: flags & MORE_TO_COME != 0 }
+    let sections: [u8] = bytes[HEADER_LEN + 4..end]
+    let more_to_come = flags & MORE_TO_COME != 0
+    if lift && !sections.is_empty() && sections[0] == 0 && size_at(sections, 1, 5)? == sections.len() - 1 {
+        let (body, batch) = try { lift_batch(sections[1..])? } catch { e => fail .Protocol("bad document in the message: $e") }
+        return Message { header, body, more_to_come, batch }
+    }
+    Message { header, body: read_sections(sections)?, more_to_come }
+}
+
+/// Reads a reply, but leaves the results in its cursor in their bytes.
+priv fn lift_batch(bytes: [u8]) -> (bson.Document, Option<RawBatch>) fails { bson.Error } {
+    let (body, batch): (bson.Document, Option<RawBatch>) = (bson.doc(), .None)
+    let it = bson.RawDocument.new(bytes)?.iter()
+    while it.next()? is .Some(e) {
+        let key = std.text.from_utf8_lossy(e.key)
+        if key != "cursor" || e.value.kind() != .Document {
+            body.push_value(key, e.value.to_value()?)
+            continue
+        }
+        let cursor = bson.doc()
+        let inner = bson.RawDocument.new(e.value.bytes())?.iter()
+        while inner.next()? is .Some(f) {
+            let name = std.text.from_utf8_lossy(f.key)
+            if (name == "firstBatch" || name == "nextBatch") && f.value.kind() == .Array {
+                if batch is .Some(_) { fail .Malformed { at: 0, reason: "the reply contains multiple cursor batches" } }
+                batch = .Some(RawBatch { field: name, bytes: f.value.bytes().to_vec() })
+            } else {
+                cursor.push_value(name, f.value.to_value()?)
+            }
+        }
+        body.push_value(key, .Document(cursor))
+    }
+    (body, batch)
 }
 
 /// Reads the sections that make up a message, and joins them into one document.

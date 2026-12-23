@@ -31,7 +31,7 @@ Package {
         Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.0" } }
         Dep {
             name: "mongo"
-            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.2.0" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
     ]
@@ -74,5 +74,6 @@ It prints `Ada was born in 1815`.
 - [Transactions](transactions.html)
 - [Change streams](change-streams.html): live updates
 - [Errors](errors.html)
+- [Testing](testing.html): test your app without a server
 - [Security and limits](security-and-limits.html): read this before you deploy
 - [Reference](reference/): every public function and type

@@ -60,9 +60,19 @@ pub struct Outcome {
     priv errors: Vec<mongo.WriteError>,
     priv concern: Option<mongo.ServerError>,
     priv labels: Vec<str>,
+    /// How many commands the server has answered.
+    priv answers: u64,
+    /// Commands were sent that the server doesn't answer.
+    pub unanswered: bool,
 }
 
-pub fn Outcome.new() -> Outcome { Outcome { result: mongo.BulkResult {}, errors: [], concern: .None, labels: [] } }
+pub fn Outcome.new() -> Outcome { Outcome { result: mongo.BulkResult {}, errors: [], concern: .None, labels: [], answers: 0, unanswered: false } }
+
+/// The error for a write that `e` ended early: `e` alone if nothing went through before it.
+pub fn Outcome.cut_short(o: Outcome, move e: mongo.Error) -> mongo.Error from {} {
+    if o.answers == 0 { return e }
+    .Write(mongo.WriteFailure { errors: o.errors.clone(), concern: o.concern.clone(), result: o.result.clone(), labels: o.labels.clone(), interrupted: .Some(move e) })
+}
 
 /// True once a document or statement failed, which ends an ordered write.
 pub fn Outcome.has_errors(o: Outcome) -> bool { !o.errors.is_empty() }
@@ -106,6 +116,7 @@ priv fn position(positions: Vec<u64>, d: bson.Document) -> u64 fails { mongo.Err
 }
 
 priv fn Outcome.add_failures(mut o: Outcome, reply: bson.Document, positions: Vec<u64>) fails { mongo.Error } {
+    o.answers += 1
     let errors = if reply.contains("writeErrors") { required<Vec<bson.Document>>(reply, "writeErrors")? } else { [] }
     for e in errors {
         let details = bson.doc()

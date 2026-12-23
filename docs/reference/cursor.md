@@ -27,6 +27,15 @@ defer cursor.close()
 while cursor.next<User>()? is .Some(user) { greet(user) }
 ```
 
+Results stay in the bytes they arrived in until you ask for them. When you need only a few
+fields of large documents, read them in place:
+
+```rust
+while cursor.advance()? {
+    if cursor.current()?.get("total")? is .Some(total) { sum += total.as_i64() ?? 0 }
+}
+```
+
 <h2 id="cursor-next">Cursor.next</h2>
 
 ```rust
@@ -34,6 +43,23 @@ pub fn Cursor.next<T: bson.Decode>(mut c: Cursor) -> Option<T> from {} needs { I
 ```
 
 The next document as a `T`, or `.None` at the end. Ask for a `bson.Document` to get it as it is.
+
+<h2 id="cursor-advance">Cursor.advance</h2>
+
+```rust
+pub fn Cursor.advance(mut c: Cursor) -> bool needs { Io } fails { Error }
+```
+
+Moves to the next document, fetching more if needed. `false` means there are no more.
+
+<h2 id="cursor-current">Cursor.current</h2>
+
+```rust
+pub fn Cursor.current(c: Cursor) -> bson.RawDocument from { c } fails { Error }
+```
+
+The document that [`Cursor.advance`](cursor.html#cursor-advance) moved to, in place. Nothing is copied, and only the fields
+you look at are checked. It is gone after the next `advance`.
 
 <h2 id="cursor-all">Cursor.all</h2>
 

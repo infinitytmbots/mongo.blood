@@ -7,6 +7,7 @@
 /// - [[Collection]] reads and writes documents.
 /// - [[Cursor]] walks results that don't fit in one reply.
 /// - [[ChangeStream]] reports changes as they happen.
+/// - [[Fake]] stands in for a server, to test code that uses this package.
 /// - [[Session]] ties operations together, and runs transactions.
 ///
 /// The parts that understand MongoDB (connection strings, messages, login, server discovery and
@@ -27,4 +28,4 @@ pub bundle Io = {
 }
 
 /// This package's version, as servers see it in their logs.
-priv const VERSION: str = "0.1.0"
+priv const VERSION: str = "0.2.0"

@@ -1,0 +1,48 @@
+/// Walking a batch of results in its bytes.
+namespace mongo
+
+priv fn batch_of(items: Vec<bson.Value>) -> Vec<u8> fails { bson.Error } {
+    // An array is stored as a document with the keys 0, 1 and so on.
+    let d = bson.doc()
+    for i in 0..items.len() { d.push_value("$i", items[i].clone()) }
+    d.to_bytes()?
+}
+
+/// How far a walk over `batch` gets, and how it ends.
+priv fn walk(batch: [u8]) -> str {
+    let (at, n): (u64, u64) = (BATCH_START, 0)
+    loop {
+        match (try step(batch, mut at)) {
+            .Ok(.Some((start, end))) => {
+                if end > batch.len() || start >= end { return "out of bounds" }
+                n += 1
+            },
+            .Ok(.None) => return "$n documents",
+            .Err(e) => return "$n, then $e",
+        }
+    }
+}
+
+test "a batch is walked document by document" {
+    assert walk([]) == "0 documents"
+    assert walk(batch_of([])?) == "0 documents"
+    assert walk(batch_of([.Document(bson.doc()), .Document(bson.doc().with("a", "text"))])?) == "2 documents"
+}
+
+test "a damaged batch is an error where it is damaged" {
+    assert walk(batch_of([.Document(bson.doc()), .Int32(5)])?) == "1, then unexpected data from MongoDB: a result isn't a document"
+    let bytes = batch_of([.Document(bson.doc().with("a", 1i32))])?
+    // The document's length is at 7: after the array's length, the type and the key `0`.
+    for size in [0u32, 4, 13, 1_000, 0xffff_ffff] {
+        let bad = bytes.clone()
+        bad.put_u32_le(7, size)
+        assert walk(bad) == "0, then unexpected data from MongoDB: a result's length is wrong"
+    }
+    assert walk(bytes[0..6]).contains("0, then")
+}
+
+test "a damaged batch never traps" (seed: u64, mut random: std.Tape) {
+    let bytes = batch_of([.Document(bson.doc().with("a", 1i32)), .Document(bson.doc().with("b", "text")), .Document(bson.doc())])?
+    tests.damage(mut random, mut bytes)
+    assert walk(bytes) != "out of bounds"
+}

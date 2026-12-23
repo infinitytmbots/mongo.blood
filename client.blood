@@ -14,6 +14,8 @@ pub struct Client {
     priv config: Config,
     priv roots: Option<tls.TrustStore>,
     priv state: std.sync.Shared<std.sync.Mutex<State>>,
+    /// Answers instead of a server, in tests.
+    priv fake: Option<FakeScript>,
 }
 
 /// What tasks share. The lock is only held to look at it, never while waiting for a server.
@@ -53,7 +55,9 @@ priv fn since(then: u64, now: u64) -> u64 { std.u64.saturating_sub(now, then) }
 pub fn Client.connect(url: str) -> Client needs { Io } fails { Error } { Client.connect_with(Config.from_url(url)?)? }
 
 /// Connects, and checks that a server answers and accepts the login.
-pub fn Client.connect_with(config: Config) -> Client needs { Io } fails { Error } {
+pub fn Client.connect_with(config: Config) -> Client needs { Io } fails { Error } { connect_to(config, .None)? }
+
+priv fn connect_to(config: Config, fake: Option<view FakeScript>) -> Client needs { Io } fails { Error } {
     config.validate()?
     let settings = config.clone()
     if !settings.srv_name.is_empty() {
@@ -77,7 +81,7 @@ pub fn Client.connect_with(config: Config) -> Client needs { Io } fails { Error 
         ids,
         looked_ns: 0,
     }
-    let client = Client { config: settings, roots, state: std.sync.Shared.new_mutex(state) }
+    let client = Client { config: settings, roots, state: std.sync.Shared.new_mutex(state), fake: if fake is .Some(script) { .Some(share_script(script)) } else { .None } }
     errdefer client.close()
     let _ = client.database("admin").run_command(bson.doc().with("ping", 1i32))?
     client
@@ -112,7 +116,7 @@ pub fn Client.database_names(c: Client) -> Vec<str> needs { Io } fails { Error }
 
 /// Ends the client's sessions and closes its connections. Close cursors and sessions first.
 pub fn Client.close(move c: Client) needs { Io } {
-    let Client { state, .. } = move c
+    let Client { state, fake, .. } = move c
     let State { pool: conns, sessions, .. } = sole_state(move state)
     let idle = conns.close()
     if !idle.is_empty() && !sessions.is_empty() {
@@ -122,6 +126,10 @@ pub fn Client.close(move c: Client) needs { Io } {
     }
     close_all(move idle)
     close_all(move conns.into_idle())
+    match move fake {
+        .Some(script) => release_script(move script),
+        .None => (),
+    }
 }
 
 priv fn end_sessions(mut idle: Vec<Conn>, ids: Vec<bson.Document>) needs { Io } fails { Error } {
@@ -160,7 +168,7 @@ priv fn check_out(c: Client, address: Address, wait: bool, deadline: u64) -> Opt
     let limit = std.num.min(deadline, deadline_after(c.config.server_selection_timeout_ms))
     loop {
         let now = std.sys.Clock.now()
-        if now >= limit { fail .Timeout { doing: "waiting for a connection" } }
+        if now >= limit { fail .Timeout { doing: "waiting for a connection", sent: false } }
         let (taken, generation, retired) = std.sync.Shared.with_mutex(c.state) { mut s =>
             let got = try s.pool.acquire(address, now)
             (got, s.topology.generation(address), s.pool.drain_retired())
@@ -176,7 +184,7 @@ priv fn check_out(c: Client, address: Address, wait: bool, deadline: u64) -> Opt
             },
             .Ok(.Create { ticket }) => {
                 let opened: Result<Conn, Error> = try {
-                    .Ok(open_conn(address, c.config, c.roots, generation, std.num.min(limit, call_deadline(c.config.connect_timeout_ms)))?)
+                    .Ok(open_conn(address, c.config, c.roots, c.fake, generation, std.num.min(limit, call_deadline(c.config.connect_timeout_ms)))?)
                 } catch { e => .Err(e) }
                 match move opened {
                     .Ok(conn) => break .Some(Lease { conn, ticket, fresh: true }),
@@ -260,7 +268,7 @@ priv fn pick_server(c: Client, need: internal.topology.Need, avoid: Vec<Address>
         let now = std.sys.Clock.now()
         if now >= limit {
             if blame is .Some(e) { fail e.clone() }
-            if now >= deadline { fail .Timeout { doing: "selecting a server" } }
+            if now >= deadline { fail .Timeout { doing: "selecting a server", sent: false } }
             fail .NoServer { reason: std.sync.Shared.with_mutex(c.state) { mut s => s.topology.describe() } }
         }
         // Only the task that finds the news old refreshes it. The others go on with what is known.

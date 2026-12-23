@@ -2,7 +2,7 @@
 title: Session
 description: "mongo.Session in Blood: operations that see each other's effects, and that can form a transaction."
 parent: Reference
-nav_order: 8
+nav_order: 9
 ---
 
 <!-- Written by .github/scripts/api_docs.py. Change the comments in the code instead. -->
