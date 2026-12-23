@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Writes docs/reference from the `///` comments of every public item.
+"""Writes docs/reference from the `///` comments of every public item, and the two files for AI
+tools: docs/llms.txt lists the pages, and docs/llms-full.txt has all of them in one.
 
 Run it from the package root after changing a public item or its comment. With --check it changes
 nothing, and fails if the reference is out of date or a guide has code that no test runs.
@@ -121,6 +122,40 @@ def prose(comment, links):
     return re.sub(r"\[\[([\w.]+)\]\]", link, text)
 
 
+def summary(name, found):
+    """One line about a page, for search results."""
+    for _, item, _, comment in found:
+        if item == name and comment:
+            first = " ".join(comment).split(". ")[0].rstrip(".")
+            text = re.sub(r"\[\[([\w.]+)\]\]", r"\1", first).replace("`", "").replace("$$", "$").replace('"', "'")
+            return f"{PACKAGE}.{name} in Blood: {text[0].lower() + text[1:]}."
+    return f"Reference for {PACKAGE} in Blood: {', '.join(i[1] for i in found[:6])}."
+
+
+def for_agents(pages):
+    """llms.txt and llms-full.txt, from the guides and the given reference pages."""
+    config = (ROOT / "docs" / "_config.yml").read_text()
+    setting = lambda key: re.search(rf'^{key}: "?([^"\n]+)"?$', config, re.M)[1]
+    site = setting("url") + setting("baseurl")
+    found = []
+    for name, text in [(p.name, p.read_text()) for p in (ROOT / "docs").glob("*.md")] + [(f"reference/{n}", t) for n, t in pages.items()]:
+        head, body = re.match(r"---\n(.*?)\n---\n(.*)", text, re.S).groups()
+        field = lambda key: (re.search(rf'^{key}: "?([^"\n]+)"?$', head, re.M) or ["", ""])[1]
+        body = re.sub(r"<!--.*?-->|\{% (?:end)?raw %\}|^\{: .*\}$|<a id=[^>]*></a>", "", body, flags=re.S | re.M)
+        body = re.sub(r"<h2[^>]*>(.*?)</h2>", r"## \1", body)
+        here = f"{site}/reference/" if name.startswith("reference/") else f"{site}/"
+        body = re.sub(r"\]\((?!https?:|#)([^)]+)\)", lambda m: f"]({here}{m[1]})", body)
+        page = name.replace("index.md", "").replace(".md", ".html")
+        order = (name.startswith("reference/"), int(field("nav_order")) if name != "reference/index.md" else 0)
+        found.append((order, field("title"), f"{site}/{page}", field("description"), re.sub(r"\n{3,}", "\n\n", body).strip()))
+    found.sort(key=lambda f: f[0])
+    intro = f"# {setting('title')}\n\n> {setting('description')}\n"
+    links = lambda ref: "\n".join(f"- [{t}]({u}): {d}" for o, t, u, d, _ in found if o[0] == ref)
+    short = f"{intro}\nEverything in one file: {site}/llms-full.txt\n\n## Guides\n\n{links(False)}\n\n## Reference\n\n{links(True)}\n"
+    full = intro + "".join(f"\n---\n\nSource: {u}\n\n{b}\n" for _, _, u, _, b in found if not u.endswith("/reference/"))
+    return {"llms.txt": short, "llms-full.txt": full}
+
+
 def render():
     pages = collect()
     order = sorted(pages, key=lambda n: (n in ("Other types", "Package"), n))
@@ -130,7 +165,7 @@ def render():
     for n, page in enumerate(order, 1):
         # The type itself, then its methods, then what they use.
         ranked = sorted(pages[page], key=lambda i: 0 if i[1] == page else 1 if i[1].startswith(page + ".") else 2)
-        text = [f"---\ntitle: {page}\nparent: Reference\nnav_order: {n}\n---", note, "{% raw %}", f"# {page}"]
+        text = [f"---\ntitle: {page}\ndescription: \"{summary(page, pages[page])}\"\nparent: Reference\nnav_order: {n}\n---", note, "{% raw %}", f"# {page}"]
         for kind, name, code, comment in ranked:
             head = f'<a id="{slug(name)}"></a>' if name == page else f'<h2 id="{slug(name)}">{name}</h2>'
             text.append(f"{head}\n\n```rust\n{code}\n```")
@@ -139,7 +174,7 @@ def render():
         out[f"{slug(page)}.md"] = "\n\n".join(text + ["{% endraw %}"]) + "\n"
     rows = [f"| [{p}]({slug(p)}.html) | {', '.join(f'[`{i[1]}`]({links[i[1]]})' for i in pages[p])} |" for p in order]
     out["index.md"] = "\n\n".join([
-        "---\ntitle: Reference\nnav_order: 90\nhas_children: true\nhas_toc: false\npermalink: /reference/\n---", note,
+        f"---\ntitle: Reference\ndescription: \"Every public function and type of {PACKAGE} for the Blood programming language.\"\nnav_order: 90\nhas_children: true\nhas_toc: false\npermalink: /reference/\n---", note,
         f"# Reference\n\nEvery public item of `{PACKAGE}`, from the comments in its code.",
         "| Page | Items |\n|---|---|\n" + "\n".join(rows)]) + "\n"
     return out
@@ -159,7 +194,9 @@ def main():
     want = render()
     if "--check" in sys.argv:
         have = {p.name: p.read_text() for p in OUT.glob("*.md")}
+        extra = for_agents(want)
         problems = [f"docs/reference/{n} is out of date: run .github/scripts/api_docs.py" for n in sorted(want.keys() | have.keys()) if want.get(n) != have.get(n)]
+        problems += [f"docs/{n} is out of date: run .github/scripts/api_docs.py" for n in extra if not (ROOT / "docs" / n).exists() or (ROOT / "docs" / n).read_text() != extra[n]]
         problems += [f"no test has this code from docs/{line}" for line in untested()]
         print("\n".join(problems) or "docs are up to date")
         return 1 if problems else 0
@@ -169,6 +206,8 @@ def main():
             old.unlink()
     for name, text in want.items():
         (OUT / name).write_text(text)
+    for name, text in for_agents(want).items():
+        (ROOT / "docs" / name).write_text(text)
     print(f"wrote {len(want)} pages")
     return 0
 

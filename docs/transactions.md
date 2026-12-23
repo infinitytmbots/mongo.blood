@@ -1,5 +1,6 @@
 ---
 title: Transactions
+description: "Run MongoDB transactions in Blood that commit, undo and retry by themselves, and handle an uncertain commit safely."
 nav_order: 4
 ---
 

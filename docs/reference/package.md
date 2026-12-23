@@ -1,5 +1,6 @@
 ---
 title: Package
+description: "Reference for mongo in Blood: Io."
 parent: Reference
 nav_order: 9
 ---

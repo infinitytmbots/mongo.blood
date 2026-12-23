@@ -1,5 +1,6 @@
 ---
 title: Config
+description: "mongo.Config in Blood: everything a Client can be told."
 parent: Reference
 nav_order: 4
 ---

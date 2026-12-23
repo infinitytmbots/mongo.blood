@@ -1,5 +1,6 @@
 ---
 title: Read and write
+description: "Find, insert, update, upsert, bulk write, aggregate and index MongoDB documents from Blood, with your own structs."
 nav_order: 3
 ---
 

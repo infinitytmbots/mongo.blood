@@ -1,0 +1,1312 @@
+# mongo: MongoDB client for Blood
+
+> mongo is a MongoDB client for the Blood programming language, with transactions, change streams, connection pooling and replica set failover.
+
+---
+
+Source: https://infinitytmbots.github.io/mongo.blood/
+
+# mongo
+
+A MongoDB client for the [Blood](https://blood-lang.org) programming language. It connects to servers and replica sets, and reads and writes documents as [bson](https://infinitytmbots.github.io/bson.blood/) or as your own structs.
+
+```
+
+It prints `Ada was born in 1815`.
+
+## Three things to know
+
+- Functions that use the client declare `needs { mongo.Io }`.
+- Write operators as `r"$set"`. In an ordinary Blood string, `$name` inserts a variable.
+- Clients, cursors, sessions and change streams must be closed. Forgetting is a compile error, and `defer x.close()` takes care of it.
+
+## Where next
+
+- [Connect](https://infinitytmbots.github.io/mongo.blood/connect.html): connection strings, TLS and settings
+- [Read and write](https://infinitytmbots.github.io/mongo.blood/read-and-write.html): queries, updates, structs and indexes
+- [Transactions](https://infinitytmbots.github.io/mongo.blood/transactions.html)
+- [Change streams](https://infinitytmbots.github.io/mongo.blood/change-streams.html): live updates
+- [Errors](https://infinitytmbots.github.io/mongo.blood/errors.html)
+- [Security and limits](https://infinitytmbots.github.io/mongo.blood/security-and-limits.html): read this before you deploy
+- [Reference](https://infinitytmbots.github.io/mongo.blood/reference/): every public function and type
+
+---
+
+Source: https://infinitytmbots.github.io/mongo.blood/connect.html
+
+# Connect
+
+`Client.connect` takes a connection string, and checks that a server answers and accepts the login.
+
+```text
+mongodb://localhost:27017
+mongodb://user:password@db.example.com/shop?tls=true
+mongodb://a.example.com,b.example.com,c.example.com/?replicaSet=rs0&tls=true
+mongodb+srv://user:password@cluster.example.com/shop
+```
+
+Characters such as `@`, `:` and `/` in a password must be percent-encoded: `p@ss` becomes `p%40ss`.
+
+```
+
+Set `timeout_ms`. Without it, an operation can wait for as long as the server stays silent.
+
+## Options
+
+| Option | Default | |
+|---|---|---|
+| `tls`, `tlsCAFile` | off, system | encrypt, and trust this PEM file instead of the system's authorities |
+| `authSource`, `authMechanism` | the database in the URL or `admin`, strongest offered | `SCRAM-SHA-256` or `SCRAM-SHA-1` |
+| `replicaSet`, `directConnection` | | require this set, or use exactly this server |
+| `maxPoolSize`, `maxIdleTimeMS` | 100, no limit | connections per server |
+| `timeoutMS` | no limit | for each operation, with its retries |
+| `connectTimeoutMS`, `serverSelectionTimeoutMS` | 10 s, 30 s | |
+| `readPreference`, `readPreferenceTags`, `readConcernLevel` | `primary` | |
+| `w`, `journal`, `wTimeoutMS` | the server's | write concern |
+| `retryReads`, `retryWrites` | on | |
+| `compressors`, `zlibCompressionLevel` | off, 6 | `zstd`, `snappy` or `zlib`, best first, separated by commas |
+| `appName` | | shown in the server's logs |
+
+Unknown options don't stop the connection. They are listed in `Config.warnings`.
+
+---
+
+Source: https://infinitytmbots.github.io/mongo.blood/read-and-write.html
+
+# Read and write
+
+Documents go in and come out as `bson.Document`, or as your own structs with `@derive(bson.Model)`.
+
+```rust
+@derive(bson.Model)
+struct Book {
+    @bson.Model(rename: "_id")
+    isbn: str,
+    title: str,
+    stock: i32 = 0,
+}
+```
+
+## Find
+
+`find_one` returns the first match. `find` returns a cursor that fetches documents in batches.
+
+```rust
+fn low_stock(books: mongo.Collection) -> Vec<str> needs { mongo.Io } fails { mongo.Error } {
+    let filter = bson.doc().with("stock", bson.doc().with(r"$lt", 5i32))
+    let cursor = books.find(filter, mongo.FindOptions { sort: bson.doc().with("title", 1i32), limit: 100 })?
+    defer cursor.close()
+    let titles: Vec<str> = []
+    while cursor.next<Book>()? is .Some(book) { titles.push(book.title.clone()) }
+    titles
+}
+```
+
+`books.find(filter)?.all<Book>()?` reads everything into a list and closes the cursor.
+
+```
+
+| Operation | Keys that `more` accepts |
+|---|---|
+| `find`, `find_one` | `collation`, `hint`, `comment`, `let`, `min`, `max`, `allowDiskUse`, `returnKey`, `showRecordId`, `noCursorTimeout`, `allowPartialResults` |
+| `aggregate` | `collation`, `hint`, `comment`, `let`, `allowDiskUse`, `bypassDocumentValidation` |
+| Update and replace | `collation`, `hint`, `sort` |
+| `find_one_and_*` | `collation`, `hint`, `comment`, `let`, `arrayFilters`, `bypassDocumentValidation` |
+| `create_index` | `collation`, `weights`, `sparse`, `hidden`, `wildcardProjection` and other index settings |
+
+Any other key is an error, so `more` can't replace a filter.
+
+For commands without a method, use `Database.run_command`. It returns the raw reply, so check it for a `writeConcernError` yourself.
+
+---
+
+Source: https://infinitytmbots.github.io/mongo.blood/transactions.html
+
+# Transactions
+
+A transaction makes several changes happen together or not at all. It needs a replica set. Transactions on sharded clusters aren't supported yet.
+
+```rust
+fn sell(s: mongo.Session, isbn: str) needs { mongo.Io } fails { mongo.Error } {
+    let in_stock = bson.doc().with("_id", isbn).with("stock", bson.doc().with(r"$gt", 0i32))
+    let taken = s.collection("shop", "books").update_one(in_stock, bson.doc().with(r"$inc", bson.doc().with("stock", -1i32)))?
+    if taken.matched == 0 { fail .Argument("sold out") }
+    let _ = s.collection("shop", "sales").insert_one(bson.doc().with("isbn", isbn))?
+}
+
+fn checkout(client: mongo.Client, isbn: str) needs { mongo.Io } fails { mongo.Error } {
+    let session = client.start_session()?
+    defer session.close()
+    session.with_transaction { s => try sell(s, isbn) }?
+}
+```
+
+```
+
+---
+
+Source: https://infinitytmbots.github.io/mongo.blood/change-streams.html
+
+# Change streams
+
+`watch` reports changes to a collection or a whole database as they happen. It needs a replica set or a sharded cluster.
+
+```rust
+fn next_sale(client: mongo.Client, after: Option<bson.Document>) -> Option<bson.Document> needs { mongo.Io } fails { mongo.Error } {
+    let sales = client.collection("shop", "sales")
+    let stream = sales.watch([], mongo.WatchOptions { resume_after: after.clone() })?
+    defer stream.close()
+    // Waits up to five seconds. An app would call this in a loop.
+    stream.next<bson.Document>(5_000)?
+}
+```
+
+`.None` means nothing happened in that time. After a broken connection or a new primary, the stream carries on by itself.
+
+## Choose what to see
+
+The first argument is a pipeline. It can filter and reshape events, but must keep their `_id`.
+
+```rust
+fn count_new(books: mongo.Collection, wait_ms: u64) -> u64 needs { mongo.Io } fails { mongo.Error } {
+    let only_new = bson.doc().with(r"$match", bson.doc().with("operationType", "insert"))
+    let stream = books.watch([only_new], mongo.WatchOptions { full_document: true })?
+    defer stream.close()
+    let n: u64 = 0
+    while stream.next<bson.Document>(wait_ms)? is .Some(_) { n += 1 }
+    n
+}
+```
+
+`full_document` adds the whole document to update events, as it is by then.
+
+## Carry on after a restart
+
+Save `stream.resume_token()` once you have dealt with an event, and pass it as `resume_after` next time. If your program stops before it saves, it sees that event again, so handling one twice should do no harm.
+
+An event that doesn't fit your type stays in the queue. Read it with `next<bson.Document>` to see what it is.
+
+When the collection is dropped or renamed, the stream ends and `next` fails with `Error.Closed`.
+
+---
+
+Source: https://infinitytmbots.github.io/mongo.blood/errors.html
+
+# Errors
+
+Everything fails with `mongo.Error`. Printing one gives a sentence for people.
+
+```rust
+fn add_book(books: mongo.Collection, book: Book) -> str needs { mongo.Io } {
+    match (try books.insert_one(book)) {
+        .Ok(_) => "added",
+        .Err(e) if e.is_duplicate_key() => "already there",
+        .Err(e) => "failed: $e",
+    }
+}
+```
+
+| Error | What it means |
+|---|---|
+| `Config`, `Unsupported`, `Argument` | Something in your code or connection string needs fixing. Nothing was sent. |
+| `Network`, `Timeout` | The operation may or may not have happened. |
+| `NoServer` | No suitable server answered in time. |
+| `Tls`, `Auth` | The server's certificate or the login was refused. |
+| `Server` | The server reported an error. `e.code()` gives MongoDB's number for it. |
+| `Write` | Some writes failed, or weren't confirmed as widely as you asked. `result` counts what went through. |
+| `UnknownCommit` | A transaction may have been committed. See [Transactions](https://infinitytmbots.github.io/mongo.blood/transactions.html). |
+| `Bson` | A document didn't fit your type, or couldn't be written. |
+| `Protocol` | The server sent something that isn't valid. |
+| `Closed` | The session or change stream has ended. |
+
+## Retries
+
+A read, or a write to one document, is tried once more after a broken connection. The server makes sure such a write happens only once. Writes to many documents aren't repeated, because that wouldn't be safe. Turn this off with `retryReads=false` and `retryWrites=false`.
+
+> Errors from the server can contain data, such as the value of a duplicate key. Don't show them to your users.
+
+---
+
+Source: https://infinitytmbots.github.io/mongo.blood/security-and-limits.html
+
+# Security and limits
+
+## Security
+
+- **Use TLS.** With `tls=true`, the certificate and host name are always checked, and nothing falls back to plain text. A mistake such as `tls=yes` is an error.
+- **Require the stronger login** with `authMechanism=SCRAM-SHA-256`. Without it, a server may choose SHA-1.
+- **Build filters from typed values**, so text from a user stays text. Never pass a user's JSON into a filter, update, pipeline or `run_command`. It can contain operators.
+- **Keep server errors private.** They can contain data from your documents. `Config` and login errors don't contain passwords.
+- **Think before you compress.** With TLS, compressing secrets next to text an attacker chooses can leak them through the message size. Compression is off by default, and logins are never compressed.
+
+Report vulnerabilities [privately](https://github.com/infinitytmbots/mongo.blood/security/advisories/new).
+
+## What Blood can't do yet
+
+- **TLS 1.2.** Blood speaks TLS 1.3 only.
+- **Logins with certificates (X.509).** Blood's TLS can't send a client certificate.
+- **Client-side field level encryption.** Other drivers use a C library from MongoDB for it.
+- **Kerberos logins.** They depend on system libraries written in C.
+
+## What isn't built yet
+
+- Transactions on sharded clusters, GridFS, load balancers, proxies, Unix sockets and `maxStalenessSeconds`
+- Logins with LDAP, AWS or OIDC
+- Events for monitoring and logging. MongoDB logs slow commands itself, with your `appName`.
+
+## Good to know
+
+- Tested with MongoDB 7.0 on standalone servers and replica sets. Servers older than 4.2 are refused. MongoDB Atlas, sharded clusters and other versions haven't been tested.
+- Servers are checked while you use the client, not in the background, so the first operation after a failure can take longer.
+- `mongodb+srv://` doesn't work on Windows.
+- Passwords for SCRAM-SHA-256 must be printable ASCII.
+
+---
+
+Source: https://infinitytmbots.github.io/mongo.blood/reference/changestream.html
+
+# ChangeStream
+
+```rust
+pub linear struct ChangeStream {
+    // private fields
+}
+```
+
+Changes to a collection or database, as documents in MongoDB's change event format.
+
+After a broken connection or a new primary, the stream carries on where it was. It needs a
+replica set or a sharded cluster.
+
+```rust
+let stream = orders.watch([])?
+defer stream.close()
+while running() {
+    if stream.next<bson.Document>(1_000)? is .Some(event) { handle(event) }
+}
+```
+
+## ChangeStream.next
+
+```rust
+pub fn ChangeStream.next<T: bson.Decode>(mut s: ChangeStream, wait_ms: u64) -> Option<T> from {} needs { Io } fails { Error }
+```
+
+The next change as a `T`, waiting up to `wait_ms` for one. `.None` means nothing happened.
+
+Fails with `Error.Closed` once the server has ended the stream, which it does when the
+collection is dropped or renamed. If typed decoding fails, the event remains queued and
+the checkpoint stays put. Use `next<bson.Document>` to read the event as a document.
+
+## ChangeStream.resume_token
+
+```rust
+pub fn ChangeStream.resume_token(s: ChangeStream) -> Option<bson.Document> from {}
+```
+
+Where the stream is now. Save it to carry on later, even in another process, with
+`WatchOptions.resume_after`.
+
+## ChangeStream.close
+
+```rust
+pub fn ChangeStream.close(move s: ChangeStream) needs { Io }
+```
+
+Tells the server that no more changes are wanted.
+
+## WatchOptions
+
+```rust
+pub struct WatchOptions {
+    /// Carry on where another stream was: its ChangeStream.resume_token.
+    pub resume_after: Option<bson.Document> = .None,
+    /// Send the whole document with each update, as it is by then, and not just what changed.
+    pub full_document: bool = false,
+    /// Additional change stream settings such as `startAtOperationTime`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+Options for `watch`.
+
+---
+
+Source: https://infinitytmbots.github.io/mongo.blood/reference/client.html
+
+# Client
+
+```rust
+pub struct Client {
+    // private fields
+}
+```
+
+Connections to a MongoDB server, replica set or sharded cluster.
+
+Make one and share it: tasks can use the same client at the same time. Close it when done.
+
+```rust
+let client = mongo.Client.connect("mongodb://localhost:27017")?
+defer client.close()
+let users = client.collection("app", "users")
+```
+
+## Client.connect
+
+```rust
+pub fn Client.connect(url: str) -> Client needs { Io } fails { Error }
+```
+
+Connects with a `mongodb://` connection string. See [`Client.connect_with`](https://infinitytmbots.github.io/mongo.blood/reference/client.html#client-connect-with).
+
+## Client.connect_with
+
+```rust
+pub fn Client.connect_with(config: Config) -> Client needs { Io } fails { Error }
+```
+
+Connects, and checks that a server answers and accepts the login.
+
+## Client.database
+
+```rust
+pub fn Client.database(c: Client, name: view str) -> Database from { c }
+```
+
+A database on the server. It doesn't have to exist yet.
+
+## Client.collection
+
+```rust
+pub fn Client.collection(c: Client, database: view str, name: view str) -> Collection from { c }
+```
+
+A collection on the server. It doesn't have to exist yet: the first write creates it.
+
+## Client.database_names
+
+```rust
+pub fn Client.database_names(c: Client) -> Vec<str> needs { Io } fails { Error }
+```
+
+The names of all databases the login may see.
+
+## Client.close
+
+```rust
+pub fn Client.close(move c: Client) needs { Io }
+```
+
+Ends the client's sessions and closes its connections. Close cursors and sessions first.
+
+## Client.start_session
+
+```rust
+pub fn Client.start_session(c: Client) -> Session from { c } needs { std.sys.Clock, std.sys.Random } fails { Error }
+```
+
+Starts a session. Fails with `Error.Unsupported` if the servers have none.
+
+---
+
+Source: https://infinitytmbots.github.io/mongo.blood/reference/collection.html
+
+# Collection
+
+```rust
+pub struct Collection {
+    /// Settings that differ from the client's.
+    pub options: CollectionOptions = CollectionOptions {},
+    // private fields
+}
+```
+
+A collection of documents.
+
+Documents go in and come out as `bson.Document` or as your own types with
+`@derive(bson.Model)`. Filters and updates are documents of typed values, so text from a user
+stays text and can't turn into an operator.
+
+## Collection.timeout_ms
+
+```rust
+pub fn Collection.timeout_ms(c: Collection) -> u64
+```
+
+## Collection.find
+
+```rust
+pub fn Collection.find(c: Collection, filter: bson.Document, options: FindOptions = FindOptions {}) -> Cursor from { c } needs { Io } fails { Error }
+```
+
+Finds every document that matches `filter`. An empty filter matches all of them.
+
+## Collection.find_one
+
+```rust
+pub fn Collection.find_one<T: bson.Decode>(c: Collection, filter: bson.Document, options: FindOptions = FindOptions {}) -> Option<T> from {} needs { Io } fails { Error }
+```
+
+The first document that matches, as a `T`.
+
+## Collection.count_documents
+
+```rust
+pub fn Collection.count_documents(c: Collection, filter: bson.Document) -> u64 needs { Io } fails { Error }
+```
+
+Counts the documents that match, by looking at each of them.
+
+## Collection.estimated_document_count
+
+```rust
+pub fn Collection.estimated_document_count(c: Collection) -> u64 needs { Io } fails { Error }
+```
+
+The number of documents according to the collection's metadata. Fast, but it can be off after
+a crash or on a sharded cluster.
+
+## Collection.distinct
+
+```rust
+pub fn Collection.distinct<T: bson.Decode>(c: Collection, field: str, filter: bson.Document) -> Vec<T> from {} needs { Io } fails { Error }
+```
+
+The different values of `field` in the documents that match.
+
+## Collection.aggregate
+
+```rust
+pub fn Collection.aggregate(c: Collection, pipeline: Vec<bson.Document>, options: AggregateOptions = AggregateOptions {}) -> Cursor from { c } needs { Io } fails { Error }
+```
+
+Runs an aggregation pipeline.
+
+## Collection.insert_one
+
+```rust
+pub fn Collection.insert_one<T: bson.Encode>(c: Collection, document: T) -> bson.Value from {} needs { Io } fails { Error }
+```
+
+Inserts one document and returns its `_id`, which is added if the document has none.
+
+## Collection.insert_many
+
+```rust
+pub fn Collection.insert_many<T: bson.Encode>(c: Collection, documents: [T]) -> Vec<bson.Value> from {} needs { Io } fails { Error }
+```
+
+Inserts documents in order and returns their `_id`s. Stops at the first that fails, with
+`Error.Write`. To try all of them, use [`Collection.bulk_write`](https://infinitytmbots.github.io/mongo.blood/reference/collection.html#collection-bulk-write).
+
+## Collection.update_one
+
+```rust
+pub fn Collection.update_one<U: bson.Encode>(c: Collection, filter: bson.Document, update: U, options: UpdateOptions = UpdateOptions {}) -> UpdateResult from {} needs { Io } fails { Error }
+```
+
+Changes the first document that matches. `update` holds operators, such as `{$set: {age: 37}}`,
+or is a list of pipeline stages.
+
+## Collection.update_many
+
+```rust
+pub fn Collection.update_many<U: bson.Encode>(c: Collection, filter: bson.Document, update: U, options: UpdateOptions = UpdateOptions {}) -> UpdateResult from {} needs { Io } fails { Error }
+```
+
+Changes every document that matches. See [`Collection.update_one`](https://infinitytmbots.github.io/mongo.blood/reference/collection.html#collection-update-one).
+
+## Collection.replace_one
+
+```rust
+pub fn Collection.replace_one<T: bson.Encode>(c: Collection, filter: bson.Document, replacement: T, options: UpdateOptions = UpdateOptions {}) -> UpdateResult from {} needs { Io } fails { Error }
+```
+
+Replaces everything but the `_id` of the first document that matches.
+
+## Collection.delete_one
+
+```rust
+pub fn Collection.delete_one(c: Collection, filter: bson.Document) -> u64 needs { Io } fails { Error }
+```
+
+Deletes the first document that matches, and returns how many were deleted.
+
+## Collection.delete_many
+
+```rust
+pub fn Collection.delete_many(c: Collection, filter: bson.Document) -> u64 needs { Io } fails { Error }
+```
+
+Deletes every document that matches, and returns how many. An empty filter matches all of them.
+
+## Collection.bulk_write
+
+```rust
+pub fn Collection.bulk_write(c: Collection, writes: Vec<Write>, options: BulkOptions = BulkOptions {}) -> BulkResult from {} needs { Io } fails { Error }
+```
+
+Runs many writes in as few round trips as possible.
+
+Fails with `Error.Write` if any of them failed. Its `result` counts the ones that went through.
+
+## Collection.bulk_write_unacknowledged
+
+```rust
+pub fn Collection.bulk_write_unacknowledged(c: Collection, writes: Vec<Write>, options: BulkOptions = BulkOptions {}) needs { Io } fails { Error }
+```
+
+Sends a batch with w=0. There is no server result, even if an individual write fails.
+
+## Collection.find_one_and_update
+
+```rust
+pub fn Collection.find_one_and_update<T: bson.Decode, U: bson.Encode>(c: Collection, filter: bson.Document, update: U, options: FindAndModifyOptions = FindAndModifyOptions {}) -> Option<T> from {} needs { Io } fails { Error }
+```
+
+Changes the first document that matches and returns it, as it was unless `return_new` is set.
+Nothing else can change it in between.
+
+## Collection.find_one_and_replace
+
+```rust
+pub fn Collection.find_one_and_replace<T: bson.Decode, R: bson.Encode>(c: Collection, filter: bson.Document, replacement: R, options: FindAndModifyOptions = FindAndModifyOptions {}) -> Option<T> from {} needs { Io } fails { Error }
+```
+
+Replaces the first document that matches and returns it, as it was unless `return_new` is set.
+
+## Collection.find_one_and_delete
+
+```rust
+pub fn Collection.find_one_and_delete<T: bson.Decode>(c: Collection, filter: bson.Document, options: FindAndModifyOptions = FindAndModifyOptions {}) -> Option<T> from {} needs { Io } fails { Error }
+```
+
+Deletes the first document that matches and returns it.
+
+## Collection.create_index
+
+```rust
+pub fn Collection.create_index(c: Collection, keys: bson.Document, options: IndexOptions = IndexOptions {}) -> str from {} needs { Io } fails { Error }
+```
+
+Makes an index on `keys`, such as `{email: 1}`, and returns its name. Does nothing if the
+same index exists.
+
+## Collection.list_indexes
+
+```rust
+pub fn Collection.list_indexes(c: Collection) -> Vec<bson.Document> from {} needs { Io } fails { Error }
+```
+
+The collection's indexes, as the server describes them.
+
+## Collection.drop_index
+
+```rust
+pub fn Collection.drop_index(c: Collection, name: str) needs { Io } fails { Error }
+```
+
+## Collection.drop
+
+```rust
+pub fn Collection.drop(c: Collection) needs { Io } fails { Error }
+```
+
+Deletes the collection with its documents and indexes.
+
+## Collection.watch
+
+```rust
+pub fn Collection.watch(c: Collection, pipeline: Vec<bson.Document>, options: WatchOptions = WatchOptions {}) -> ChangeStream from { c } needs { Io } fails { Error }
+```
+
+Watches this collection. `pipeline` can filter and reshape the events, but must keep their `_id`.
+
+## CollectionOptions
+
+```rust
+pub struct CollectionOptions {
+    pub read_preference: Option<ReadPreference> = .None,
+    pub read_concern: Option<str> = .None,
+    pub write_concern: Option<WriteConcern> = .None,
+    pub timeout_ms: Option<u64> = .None,
+}
+```
+
+Settings for one collection. `.None` uses the client's.
+
+## FindOptions
+
+```rust
+pub struct FindOptions {
+    pub sort: bson.Document = bson.Document.new(),
+    /// Fields to return, such as `{name: 1}`.
+    pub projection: bson.Document = bson.Document.new(),
+    pub skip: u64 = 0,
+    pub limit: u64 = 0,
+    /// Documents per round trip.
+    pub batch_size: u32 = 0,
+    /// Additional options for `find`, such as `hint` or `collation`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+Options for [`Collection.find`](https://infinitytmbots.github.io/mongo.blood/reference/collection.html#collection-find) and [`Collection.find_one`](https://infinitytmbots.github.io/mongo.blood/reference/collection.html#collection-find-one). Empty documents and zeros mean "not set".
+
+## AggregateOptions
+
+```rust
+pub struct AggregateOptions {
+    /// Documents per round trip.
+    pub batch_size: u32 = 0,
+    /// Additional options for `aggregate`, such as `allowDiskUse` or `let`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+## UpdateOptions
+
+```rust
+pub struct UpdateOptions {
+    /// Insert a document if none matches.
+    pub upsert: bool = false,
+    /// Conditions for the `$[name]` placeholders of the update.
+    pub array_filters: Vec<bson.Document> = [],
+    /// Additional options for `update`, such as `hint` or `collation`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+## UpdateResult
+
+```rust
+pub struct UpdateResult {
+    /// Documents that matched the filter.
+    pub matched: u64,
+    /// Documents that changed. Lower than `matched` when some already had the new values.
+    pub modified: u64,
+    /// The `_id` of the document an upsert inserted.
+    pub upserted_id: Option<bson.Value>,
+}
+```
+
+## FindAndModifyOptions
+
+```rust
+pub struct FindAndModifyOptions {
+    /// Decides which document is taken when several match.
+    pub sort: bson.Document = bson.Document.new(),
+    pub projection: bson.Document = bson.Document.new(),
+    /// Insert a document if none matches.
+    pub upsert: bool = false,
+    /// Return the document as it is after the change instead of before.
+    pub return_new: bool = false,
+    /// Additional options for `findAndModify`, such as `hint` or `collation`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+Options for the `find_one_and_` methods.
+
+## IndexOptions
+
+```rust
+pub struct IndexOptions {
+    /// Empty for MongoDB's usual name, such as `email_1`.
+    pub name: str = "",
+    pub unique: bool = false,
+    /// Delete documents this many seconds after the indexed date.
+    pub expire_after_seconds: Option<u32> = .None,
+    /// Index only the documents that match.
+    pub partial_filter: bson.Document = bson.Document.new(),
+    /// Additional options for `createIndexes`, such as `collation` or `weights`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+## Write
+
+```rust
+pub enum Write {
+    Insert(bson.Document),
+    UpdateOne { filter: bson.Document, update: bson.Document, upsert: bool },
+    UpdateMany { filter: bson.Document, update: bson.Document, upsert: bool },
+    ReplaceOne { filter: bson.Document, replacement: bson.Document, upsert: bool },
+    DeleteOne { filter: bson.Document },
+    DeleteMany { filter: bson.Document },
+}
+```
+
+One write of a [`Collection.bulk_write`](https://infinitytmbots.github.io/mongo.blood/reference/collection.html#collection-bulk-write).
+
+## BulkOptions
+
+```rust
+@derive(Copy)
+pub struct BulkOptions {
+    /// Stop at the first error. `false` tries every write, in any order.
+    pub ordered: bool = true,
+}
+```
+
+---
+
+Source: https://infinitytmbots.github.io/mongo.blood/reference/config.html
+
+# Config
+
+```rust
+pub struct Config {
+    /// Servers to start from. The rest of a replica set is found through them.
+    pub hosts: Vec<Address>,
+    /// The name in a `mongodb+srv://` string. Its DNS records supply `hosts`.
+    pub srv_name: str = "",
+    /// Account to log in with.
+    pub credentials: Option<Credentials> = .None,
+    /// Database named in the connection string, or `""`.
+    pub database: str = "",
+    /// Name the replica set must have. Setting it turns on discovery from a single host.
+    pub replica_set: str = "",
+    /// Talk to exactly one server and don't look for others.
+    pub direct: bool = false,
+    pub tls: bool = false,
+    /// PEM file with the certificate authorities to trust instead of the system's.
+    pub tls_ca_file: str = "",
+    /// Ways to compress messages, best first. The first one the server knows is used. Empty turns
+    /// compression off.
+    pub compressors: Vec<Compressor> = [],
+    /// How hard zlib tries, from 0 to 9.
+    pub zlib_level: u8 = 6,
+    /// Shown in the server's logs.
+    pub app_name: str = "",
+    /// Limit for opening one connection, with TLS and login.
+    pub connect_timeout_ms: u64 = 10_000,
+    /// Limit for finding a server that can take an operation.
+    pub server_selection_timeout_ms: u64 = 30_000,
+    /// Limit for each whole operation. 0 means none.
+    pub timeout_ms: u64 = 0,
+    /// Most connections to one server. 0 means no limit.
+    pub max_pool_size: u64 = 100,
+    /// Close a connection that was idle this long. 0 keeps them.
+    pub max_idle_time_ms: u64 = 0,
+    /// Look at the servers again when the last look is older than this.
+    pub heartbeat_ms: u64 = 10_000,
+    /// Servers this much slower than the fastest still share the reads.
+    pub local_threshold_ms: u64 = 15,
+    pub read_preference: ReadPreference = ReadPreference {},
+    /// Read concern level, such as `majority`. `""` leaves it to the server.
+    pub read_concern: str = "",
+    pub write_concern: WriteConcern = WriteConcern {},
+    /// Try a write once more after a network error, when the servers can tell it's the same write.
+    pub retry_writes: bool = true,
+    /// Try a read once more after a network error.
+    pub retry_reads: bool = true,
+    /// Problems in the connection string that didn't stop it from working.
+    pub warnings: Vec<str> = [],
+}
+```
+
+Everything a [`Client`](https://infinitytmbots.github.io/mongo.blood/reference/client.html#client) can be told. Every field but `hosts` has a default.
+
+## Config.from_url
+
+```rust
+pub fn Config.from_url(url: str) -> Config from {} fails { Error }
+```
+
+Reads a connection string.
+
+Unknown options and invalid values are skipped and noted in `warnings`, as MongoDB's
+specification asks, unless they would have turned TLS on. Options that weaken or change security in a way this package can't provide
+fail with `Error.Unsupported` instead.
+
+## Config.validate
+
+```rust
+pub fn Config.validate(c: Config) fails { Error }
+```
+
+Checks settings against each other. [`Client.connect_with`](https://infinitytmbots.github.io/mongo.blood/reference/client.html#client-connect-with) does this for you.
+
+## Mechanism
+
+```rust
+@derive(Copy, Eq, Show)
+pub enum Mechanism {
+    ScramSha256,
+    ScramSha1,
+}
+```
+
+How to prove the password.
+
+## Credentials
+
+```rust
+@derive(Eq)
+pub struct Credentials {
+    pub username: str,
+    pub password: str,
+    /// The database that holds the account. `""` takes it from DNS, for `mongodb+srv://` names.
+    pub source: str = "admin",
+    /// `.None` asks the server, and prefers SHA-256.
+    pub mechanism: Option<Mechanism> = .None,
+}
+```
+
+A name and password. Printing one hides both.
+
+## Compressor
+
+```rust
+@derive(Copy, Eq, Show)
+pub enum Compressor { Snappy, Zlib, Zstd }
+```
+
+A way to compress messages. Snappy is the fastest, and zstd usually makes the smallest.
+
+## ReadMode
+
+```rust
+@derive(Copy, Eq, Show)
+pub enum ReadMode {
+    Primary,
+    PrimaryPreferred,
+    Secondary,
+    SecondaryPreferred,
+    Nearest,
+}
+```
+
+Which servers of a replica set may answer reads.
+
+## ReadPreference
+
+```rust
+@derive(Eq, Show)
+pub struct ReadPreference {
+    pub mode: ReadMode = .Primary,
+    /// Sets of tags to look for, most wanted first. An empty document matches every server.
+    pub tag_sets: Vec<bson.Document> = [],
+}
+```
+
+## Acknowledge
+
+```rust
+@derive(Eq, Show)
+pub enum Acknowledge {
+    /// This many. 0 means the server doesn't answer at all, so errors go unseen.
+    Nodes(u32),
+    /// More than half of the replica set.
+    Majority,
+    /// A custom write concern defined on the server.
+    Tag(str),
+}
+```
+
+How many servers must confirm a write.
+
+## WriteConcern
+
+```rust
+@derive(Eq, Show)
+pub struct WriteConcern {
+    /// `.None` leaves it to the server, which waits for the majority since MongoDB 5.0.
+    pub w: Option<Acknowledge> = .None,
+    /// Wait for the on-disk journal.
+    pub journal: Option<bool> = .None,
+    /// Give up waiting for the other servers after this long. 0 waits forever.
+    pub timeout_ms: u64 = 0,
+}
+```
+
+How safely a write must be stored before it counts as done.
+
+## Address.parse
+
+```rust
+pub fn Address.parse(text: str) -> Address from {} fails { Error }
+```
+
+Reads `host`, `host:port` or `[::1]:port`.
+
+## Address
+
+```rust
+@derive(Eq, Hash)
+pub struct Address {
+    /// A host name, or an IPv4 or IPv6 address without brackets.
+    pub host: str,
+    pub port: u16 = 27017,
+}
+```
+
+One server.
+
+---
+
+Source: https://infinitytmbots.github.io/mongo.blood/reference/cursor.html
+
+# Cursor
+
+```rust
+pub linear struct Cursor {
+    // private fields
+}
+```
+
+The documents a query found, fetched a batch at a time.
+
+```rust
+let cursor = users.find(bson.doc())?
+defer cursor.close()
+while cursor.next<User>()? is .Some(user) { greet(user) }
+```
+
+## Cursor.next
+
+```rust
+pub fn Cursor.next<T: bson.Decode>(mut c: Cursor) -> Option<T> from {} needs { Io } fails { Error }
+```
+
+The next document as a `T`, or `.None` at the end. Ask for a `bson.Document` to get it as it is.
+
+## Cursor.all
+
+```rust
+pub fn Cursor.all<T: bson.Decode>(move c: Cursor) -> Vec<T> from {} needs { Io } fails { Error }
+```
+
+Reads everything that is left into a list and closes the cursor.
+
+## Cursor.close
+
+```rust
+pub fn Cursor.close(move c: Cursor) needs { Io }
+```
+
+Tells the server that the rest isn't needed.
+
+---
+
+Source: https://infinitytmbots.github.io/mongo.blood/reference/database.html
+
+# Database
+
+```rust
+pub struct Database {
+    // private fields
+}
+```
+
+## Database.collection
+
+```rust
+pub fn Database.collection(d: Database, name: view str) -> Collection from { d }
+```
+
+## Database.create_collection
+
+```rust
+pub fn Database.create_collection(d: Database, name: view str, options: bson.Document = bson.Document.new()) needs { Io } fails { Error }
+```
+
+Creates a collection with settings, such as `{capped: true, size: 1048576}`, `validator` or
+`timeseries`. Without settings there is no need: the first write creates it.
+
+## Database.run_command
+
+```rust
+pub fn Database.run_command(d: Database, body: bson.Document) -> bson.Document from {} needs { Io } fails { Error }
+```
+
+Runs any command on the primary and returns its reply.
+
+This is the way to everything that has no method of its own. The command's name must be the
+document's first field.
+
+## Database.collection_names
+
+```rust
+pub fn Database.collection_names(d: Database) -> Vec<str> from {} needs { Io } fails { Error }
+```
+
+The names of the database's collections and views.
+
+## Database.drop
+
+```rust
+pub fn Database.drop(d: Database) needs { Io } fails { Error }
+```
+
+Deletes the database and everything in it.
+
+## Database.watch
+
+```rust
+pub fn Database.watch(d: Database, pipeline: Vec<bson.Document>, options: WatchOptions = WatchOptions {}) -> ChangeStream from { d } needs { Io } fails { Error }
+```
+
+Watches every collection of this database. See [`Collection.watch`](https://infinitytmbots.github.io/mongo.blood/reference/collection.html#collection-watch).
+
+---
+
+Source: https://infinitytmbots.github.io/mongo.blood/reference/error.html
+
+# Error
+
+```rust
+@derive(Eq)
+pub enum Error {
+    /// The connection string or an option is wrong. The text never quotes the connection string.
+    Config(str),
+    /// This package doesn't support what was asked for.
+    Unsupported(str),
+    /// An argument the server would refuse or misread, such as an update without operators.
+    Argument(str),
+    /// The connection couldn't be opened, or broke. The operation may or may not have happened.
+    Network { address: str, reason: str },
+    /// Time ran out. The operation may or may not have happened.
+    Timeout { doing: str },
+    /// No server that can take the operation was found in time.
+    NoServer { reason: str },
+    /// The commit may have succeeded. Retry commit on the same session before doing other work.
+    UnknownCommit(str),
+    /// TLS refused the server, or the server refused TLS.
+    Tls { address: str, reason: str },
+    /// The server refused the login, or couldn't prove it knows the password itself.
+    Auth(str),
+    /// The server sent something that isn't valid MongoDB protocol.
+    Protocol(str),
+    /// The server ran the command and reported an error.
+    Server(ServerError),
+    /// Some documents of a write failed, or the write concern wasn't met.
+    Write(WriteFailure),
+    /// A document couldn't be read or written as BSON.
+    Bson(bson.Error),
+    /// The client, cursor or session was already closed, or is used in the wrong order.
+    Closed(str),
+}
+```
+
+Every failure in this package.
+
+## Error.is_duplicate_key
+
+```rust
+pub fn Error.is_duplicate_key(e: Error) -> bool
+```
+
+True when a write broke a unique index, `_id` included.
+
+## Error.code
+
+```rust
+pub fn Error.code(e: Error) -> Option<i32>
+```
+
+The server's code, when the server reported the error.
+
+## Error.has_label
+
+```rust
+pub fn Error.has_label(e: Error, label: str) -> bool
+```
+
+True when the driver or server attached `label`, such as `TransientTransactionError`.
+
+## ServerError
+
+```rust
+@derive(Eq)
+pub struct ServerError {
+    /// MongoDB's error code, such as 13 for `Unauthorized`.
+    pub code: i32,
+    /// The code's name, such as `Unauthorized`. Empty if the server didn't send it.
+    pub name: str,
+    pub message: str,
+    /// Structured errInfo, when supplied by the server.
+    pub details: bson.Document = bson.Document.new(),
+    /// Labels such as `TransientTransactionError`.
+    pub labels: Vec<str> = [],
+}
+```
+
+An error the server reported for a whole command.
+
+## WriteFailure
+
+```rust
+@derive(Eq)
+pub struct WriteFailure {
+    pub errors: Vec<WriteError>,
+    /// Set when the write happened but wasn't confirmed as widely as the write concern asks.
+    pub concern: Option<ServerError>,
+    /// What the write did before and besides the failures.
+    pub result: BulkResult,
+    pub labels: Vec<str> = [],
+}
+```
+
+The parts of a write that failed. The rest of it went through.
+
+## WriteError
+
+```rust
+@derive(Eq)
+pub struct WriteError {
+    /// Its position in the list you passed.
+    pub index: u64,
+    pub code: i32,
+    pub message: str,
+    /// More from the server, such as the key that was a duplicate. Empty if there is none.
+    pub details: bson.Document,
+}
+```
+
+One document or statement that failed.
+
+## BulkResult
+
+```rust
+@derive(Eq, Show)
+pub struct BulkResult {
+    pub inserted: u64 = 0,
+    /// Documents an update or replace found.
+    pub matched: u64 = 0,
+    /// Documents an update or replace changed. Lower than `matched` when some already had the new values.
+    pub modified: u64 = 0,
+    pub deleted: u64 = 0,
+    /// Documents an upsert added, by the position of the operation that added them.
+    pub upserted: Vec<Upserted> = [],
+}
+```
+
+Counts from a write.
+
+## Upserted
+
+```rust
+@derive(Eq, Show)
+pub struct Upserted {
+    pub index: u64,
+    pub id: bson.Value,
+}
+```
+
+A document added by an upsert.
+
+---
+
+Source: https://infinitytmbots.github.io/mongo.blood/reference/session.html
+
+# Session
+
+```rust
+pub struct Session {
+    // private fields
+}
+```
+
+Operations that see each other's effects, and that can form a transaction.
+
+Use the collections that [`Session.collection`](https://infinitytmbots.github.io/mongo.blood/reference/session.html#session-collection) returns: operations on other collections
+aren't part of the session. A session serves one task at a time.
+
+## Session.database
+
+```rust
+pub fn Session.database(s: Session, name: view str) -> Database from { s }
+```
+
+A database whose operations are part of this session.
+
+## Session.collection
+
+```rust
+pub fn Session.collection(s: Session, database: view str, name: view str) -> Collection from { s }
+```
+
+A collection whose operations are part of this session.
+
+## Session.begin
+
+```rust
+pub fn Session.begin(s: Session) fails { Error }
+```
+
+Begins a transaction. It needs a replica set, and ends with [`Session.commit`](https://infinitytmbots.github.io/mongo.blood/reference/session.html#session-commit) or [`Session.abort`](https://infinitytmbots.github.io/mongo.blood/reference/session.html#session-abort).
+
+## Session.commit
+
+```rust
+pub fn Session.commit(s: Session) needs { Io } fails { Error }
+```
+
+Makes everything in the transaction happen at once.
+
+If the result has the UnknownTransactionCommitResult label, retry commit on this session
+before starting another operation. The server recognizes the same transaction number.
+
+## Session.abort
+
+```rust
+pub fn Session.abort(s: Session) needs { Io }
+```
+
+Undoes everything in the transaction. Errors don't matter: the server gives up on a
+transaction by itself when nothing more is heard of it.
+
+## Session.close
+
+```rust
+pub fn Session.close(move s: Session) needs { Io }
+```
+
+Ends the session, aborting a transaction that is still open.
+
+## Session.with_transaction
+
+```rust
+pub fn Session.with_transaction<T>(s: Session, body: |Session| -> Result<T, Error> from { body } fails E) -> T needs { Io } fails { Error, E }
+```
+
+Runs `body` in a transaction: commits if it returns `.Ok`, and undoes everything if not.
+
+When the server asks for it, or a connection breaks, `body` runs again from the start, for up to
+two minutes or the client's `timeout_ms`. So it should do nothing outside the database that can't
+be repeated. Use `try` on a function that takes the session:
+
+```rust
+let session = client.start_session()?
+defer session.close()
+let order = session.with_transaction { s => try place_order(s, cart) }?
+```
+
+A failure raised with `?` directly in the block undoes everything too, but isn't tried again.
+
+---
+
+Source: https://infinitytmbots.github.io/mongo.blood/reference/package.html
+
+# Package
+
+## Io
+
+```rust
+pub bundle Io = {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+}
+```
+
+Everything a call to a server may use. Write `needs { mongo.Io }` on functions that make calls.
+
+`std.sys.Host` provides all of it.

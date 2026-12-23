@@ -1,5 +1,6 @@
 ---
 title: ChangeStream
+description: "mongo.ChangeStream in Blood: changes to a collection or database, as documents in MongoDB's change event format."
 parent: Reference
 nav_order: 1
 ---

@@ -1,0 +1,28 @@
+# mongo: MongoDB client for Blood
+
+> mongo is a MongoDB client for the Blood programming language, with transactions, change streams, connection pooling and replica set failover.
+
+Everything in one file: https://infinitytmbots.github.io/mongo.blood/llms-full.txt
+
+## Guides
+
+- [Get started](https://infinitytmbots.github.io/mongo.blood/): Install the MongoDB client for the Blood programming language, connect to a server, and insert and find your first document.
+- [Connect](https://infinitytmbots.github.io/mongo.blood/connect.html): Connect Blood to MongoDB: connection strings, TLS, connection pooling, time limits, compression and every supported option.
+- [Read and write](https://infinitytmbots.github.io/mongo.blood/read-and-write.html): Find, insert, update, upsert, bulk write, aggregate and index MongoDB documents from Blood, with your own structs.
+- [Transactions](https://infinitytmbots.github.io/mongo.blood/transactions.html): Run MongoDB transactions in Blood that commit, undo and retry by themselves, and handle an uncertain commit safely.
+- [Change streams](https://infinitytmbots.github.io/mongo.blood/change-streams.html): Watch a MongoDB collection or database for live changes in Blood, filter events, and resume after a restart.
+- [Errors](https://infinitytmbots.github.io/mongo.blood/errors.html): What each mongo.Error means in Blood, how to spot duplicate keys, and which MongoDB operations are retried.
+- [Security and limits](https://infinitytmbots.github.io/mongo.blood/security-and-limits.html): Security advice for the Blood MongoDB client, and what it does not support yet: TLS 1.2, X.509, GridFS and more.
+
+## Reference
+
+- [Reference](https://infinitytmbots.github.io/mongo.blood/reference/): Every public function and type of mongo for the Blood programming language.
+- [ChangeStream](https://infinitytmbots.github.io/mongo.blood/reference/changestream.html): mongo.ChangeStream in Blood: changes to a collection or database, as documents in MongoDB's change event format.
+- [Client](https://infinitytmbots.github.io/mongo.blood/reference/client.html): mongo.Client in Blood: connections to a MongoDB server, replica set or sharded cluster.
+- [Collection](https://infinitytmbots.github.io/mongo.blood/reference/collection.html): mongo.Collection in Blood: a collection of documents.
+- [Config](https://infinitytmbots.github.io/mongo.blood/reference/config.html): mongo.Config in Blood: everything a Client can be told.
+- [Cursor](https://infinitytmbots.github.io/mongo.blood/reference/cursor.html): mongo.Cursor in Blood: the documents a query found, fetched a batch at a time.
+- [Database](https://infinitytmbots.github.io/mongo.blood/reference/database.html): Reference for mongo in Blood: Database.collection, Database.create_collection, Database.run_command, Database.collection_names, Database.drop, Database.watch.
+- [Error](https://infinitytmbots.github.io/mongo.blood/reference/error.html): mongo.Error in Blood: every failure in this package.
+- [Session](https://infinitytmbots.github.io/mongo.blood/reference/session.html): mongo.Session in Blood: operations that see each other's effects, and that can form a transaction.
+- [Package](https://infinitytmbots.github.io/mongo.blood/reference/package.html): Reference for mongo in Blood: Io.

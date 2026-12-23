@@ -1,5 +1,6 @@
 ---
 title: Client
+description: "mongo.Client in Blood: connections to a MongoDB server, replica set or sharded cluster."
 parent: Reference
 nav_order: 2
 ---

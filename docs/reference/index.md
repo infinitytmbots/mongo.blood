@@ -1,5 +1,6 @@
 ---
 title: Reference
+description: "Every public function and type of mongo for the Blood programming language."
 nav_order: 90
 has_children: true
 has_toc: false

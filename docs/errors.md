@@ -1,5 +1,6 @@
 ---
 title: Errors
+description: "What each mongo.Error means in Blood, how to spot duplicate keys, and which MongoDB operations are retried."
 nav_order: 6
 ---
 

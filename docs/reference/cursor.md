@@ -1,5 +1,6 @@
 ---
 title: Cursor
+description: "mongo.Cursor in Blood: the documents a query found, fetched a batch at a time."
 parent: Reference
 nav_order: 5
 ---

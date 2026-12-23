@@ -1,5 +1,6 @@
 ---
 title: Database
+description: "Reference for mongo in Blood: Database.collection, Database.create_collection, Database.run_command, Database.collection_names, Database.drop, Database.watch."
 parent: Reference
 nav_order: 6
 ---

@@ -1,5 +1,6 @@
 ---
 title: Security and limits
+description: "Security advice for the Blood MongoDB client, and what it does not support yet: TLS 1.2, X.509, GridFS and more."
 nav_order: 7
 ---
 

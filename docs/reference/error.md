@@ -1,5 +1,6 @@
 ---
 title: Error
+description: "mongo.Error in Blood: every failure in this package."
 parent: Reference
 nav_order: 7
 ---

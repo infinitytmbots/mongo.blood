@@ -1,5 +1,6 @@
 ---
 title: Collection
+description: "mongo.Collection in Blood: a collection of documents."
 parent: Reference
 nav_order: 3
 ---

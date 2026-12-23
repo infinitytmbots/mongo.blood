@@ -1,12 +1,13 @@
 ---
 title: Get started
+description: "Install the MongoDB client for the Blood programming language, connect to a server, and insert and find your first document."
 nav_order: 1
 permalink: /
 ---
 
 # mongo
 
-A MongoDB client for [Blood](https://github.com/anomalyco/blood). It connects to servers and replica sets, and reads and writes documents as [bson](https://infinitytmbots.github.io/bson.blood/) or as your own structs.
+A MongoDB client for the [Blood](https://blood-lang.org) programming language. It connects to servers and replica sets, and reads and writes documents as [bson](https://infinitytmbots.github.io/bson.blood/) or as your own structs.
 
 {: .warning }
 > Not for production yet. Blood is early pre-alpha, and its cryptography and TLS, which this package relies on, are unaudited.

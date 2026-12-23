@@ -1,5 +1,6 @@
 ---
 title: Connect
+description: "Connect Blood to MongoDB: connection strings, TLS, connection pooling, time limits, compression and every supported option."
 nav_order: 2
 ---
 

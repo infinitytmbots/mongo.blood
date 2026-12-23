@@ -1,5 +1,6 @@
 ---
 title: Change streams
+description: "Watch a MongoDB collection or database for live changes in Blood, filter events, and resume after a restart."
 nav_order: 5
 ---
 
