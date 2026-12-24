@@ -39,7 +39,6 @@ case "${1:-}" in
         done
         ;;
     failover)
-        port=37211
         container=$(docker run --rm -d -p 127.0.0.1:37211-37213:37211-37213 --entrypoint sh mongo:7 -ec '
             for member in 37211 37212 37213; do
                 mkdir "/tmp/rs$member"
@@ -47,7 +46,8 @@ case "${1:-}" in
                     --wiredTigerCacheSizeGB 0.25 --logpath "/tmp/m$member.log" --fork
             done
             exec tail -f /tmp/m37211.log')
-        until_ready mongo_eval 'db.adminCommand({ping:1})'
+        # They start one by one, and the election needs them all. The last one here gets the commands below.
+        for port in 37213 37212 37211; do until_ready mongo_eval 'db.adminCommand({ping:1})'; done
         mongo_eval 'rs.initiate({_id:"audit",members:[37211,37212,37213].map((p,i)=>({_id:i,host:"127.0.0.1:"+p}))})'
         until_ready mongo_eval 'let states=rs.status().members.map(m=>m.state); if (!states.includes(1) || states.filter(x=>x===2).length!==2) quit(1)'
         export MONGO_TEST_REQUIRE_FAILOVER=1

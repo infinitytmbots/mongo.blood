@@ -6,10 +6,10 @@ nav_order: 7
 
 # Test your app without a server
 
-`mongo.Fake` stands in for a MongoDB server. You tell it what to answer, run your code, and look at what it was asked.
+Use `mongo.Fake` to test how your code responds to a server error. Here the second insert gets a scripted duplicate key error. The example uses [`Book`](read-and-write.html) and [`add_book`](errors.html).
 
 ```rust
-test "a new book is stored once" {
+test "a duplicate key reply is reported as already there" {
     provide { std.sys.Host } {
         let fake = mongo.Fake.new()?
         defer fake.close()
@@ -22,10 +22,10 @@ test "a new book is stored once" {
 }
 ```
 
-Your code gets a real `Client`. Cursors, retries, transactions and change streams run the same code as in production, and no network is used.
+The fake provides a `Client` that runs the driver’s cursor, retry, transaction and change stream code without a network connection.
 
 {: .warning }
-> The fake doesn't store documents or understand queries. It can tell you that a filter was sent, not that the filter is right. Keep a few tests against a real server for that.
+> The fake records commands but never stores documents or evaluates filters. Test filter behavior and index constraints against [a real server](https://github.com/infinitytmbots/mongo.blood#testing).
 >
 > It always acts as a replica set. Transactions and change streams that work here still fail on a standalone server.
 
@@ -50,10 +50,10 @@ By default inserts succeed, transactions commit and change streams wait without 
 
 ## Failures
 
-These are hard to produce with a real server, and one line here:
+Script two lost replies to exercise the [`charge` example](errors.html). The first triggers the driver's retry. The second leaves the outcome uncertain.
 
 ```rust
-test "a payment that may have gone through isn't repeated" {
+test "two lost replies leave the payment outcome unclear" {
     provide { std.sys.Host } {
         let fake = mongo.Fake.new()?
         defer fake.close()

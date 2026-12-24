@@ -1,12 +1,12 @@
 ---
 title: Transactions
-description: "Run MongoDB transactions in Blood that commit, undo and retry by themselves, and handle an uncertain commit safely."
+description: "Run a MongoDB transaction in Blood and distinguish a retry of the whole transaction from a retry of its commit."
 nav_order: 4
 ---
 
 # Transactions
 
-A transaction makes several changes happen together or not at all. It needs a replica set. Transactions on sharded clusters aren't supported yet.
+This example decrements the stock count and records the sale in one transaction. The driver requires a replica set and does not support transactions on sharded clusters.
 
 ```rust
 fn sell(s: mongo.Session, isbn: str) needs { mongo.Io } fails { mongo.Error } {
@@ -28,15 +28,13 @@ fn checkout(client: mongo.Client, isbn: str) needs { mongo.Io } fails { mongo.Er
 
 ## When it runs again
 
-`with_transaction` commits if the block returns `.Ok`, and undoes everything if not. It runs the block again when another transaction got in the way or the connection broke, for up to `timeout_ms`, or two minutes.
+`with_transaction` commits when the block returns `.Ok`. The example uses `try sell(s, isbn)` so the driver can retry the block after a transient transaction error or a broken connection during the body. A failure raised directly with `?` aborts the attempt and propagates to the caller.
 
-So keep emails, payments and other effects outside the block, or they can happen twice.
+All attempts share the client's `timeout_ms`, or two minutes by default. If the commit result is uncertain, the driver retries only the commit. Keep emails and other external side effects outside the transaction block because the block can run more than once.
 
-A failure raised with `?` directly in the block also undoes everything, but isn't tried again. That is why the example uses `try`.
+## Manual transactions
 
-## By hand
-
-`begin`, `commit` and `abort` do the same in steps. If a commit fails with the label `UnknownTransactionCommitResult`, it may have happened. Call `commit` again on the same session. Don't repeat the work.
+Use `begin`, `commit` and `abort` for explicit control. A nested `begin` fails and leaves the outer transaction open. If a commit fails with the label `UnknownTransactionCommitResult`, retry `commit` on the same session before starting other work. Replaying the entire sale could decrement stock twice.
 
 ```rust
 fn commit_surely(session: mongo.Session) needs { mongo.Io } fails { mongo.Error } {

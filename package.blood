@@ -4,11 +4,11 @@
 Package {
     name: "mongo"
     version: "0.2.0"
-    toolchain: "0.0.19"
+    toolchain: "0.0.21"
     caps: [.Clock, .Fs, .Net, .Random]
     test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler]
     deps: [
-        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.0" } }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.1" } }
         Dep { name: "pool", source: .Blood }
         Dep { name: "snappy", source: .Blood, caps: [] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

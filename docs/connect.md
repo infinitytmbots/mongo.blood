@@ -6,7 +6,7 @@ nav_order: 2
 
 # Connect
 
-`Client.connect` takes a connection string, and checks that a server answers and accepts the login.
+`Client.connect` checks that a server answers and, if you supply credentials, that the login succeeds.
 
 ```text
 mongodb://localhost:27017
@@ -15,14 +15,14 @@ mongodb://a.example.com,b.example.com,c.example.com/?replicaSet=rs0&tls=true
 mongodb+srv://user:password@cluster.example.com/shop
 ```
 
-Characters such as `@`, `:` and `/` in a password must be percent-encoded: `p@ss` becomes `p%40ss`.
+Percent-encode characters such as `@`, `:` and `/` in the password. For example, write `p@ss` as `p%40ss`.
 
 {: .warning }
 > `mongodb://` is plain text unless you add `tls=true`. `mongodb+srv://` uses TLS by default.
 
 ## One client for the whole app
 
-Make one client and share it. It keeps a pool of connections, and tasks can use it at the same time.
+Create one client and share its connection pool across tasks. Here each task counts documents in a different collection.
 
 ```rust
 fn count_all(client: mongo.Client, names: Vec<str>) -> Vec<Result<u64, mongo.Error>> needs { mongo.Io, std.tasks.Tasks } {
@@ -48,17 +48,17 @@ Set `timeout_ms`. Without it, an operation can wait for as long as the server st
 
 ## Options
 
-| Option | Default | |
+| Option | Default | Purpose |
 |---|---|---|
-| `tls`, `tlsCAFile` | off, system | encrypt, and trust this PEM file instead of the system's authorities |
+| `tls`, `tlsCAFile` | off for `mongodb://`, on for `mongodb+srv://`, system CAs | enable TLS and optionally select a PEM trust file |
 | `authSource`, `authMechanism` | the database in the URL or `admin`, strongest offered | `SCRAM-SHA-256` or `SCRAM-SHA-1` |
 | `replicaSet`, `directConnection` | | require this set, or use exactly this server |
 | `maxPoolSize`, `maxIdleTimeMS` | 100, no limit | connections per server |
-| `timeoutMS` | no limit | for each operation, with its retries |
-| `connectTimeoutMS`, `serverSelectionTimeoutMS` | 10 s, 30 s | |
+| `timeoutMS` | no limit | deadline for one operation including retries, or for one cursor batch |
+| `connectTimeoutMS`, `serverSelectionTimeoutMS` | 10 s, 30 s | limits for connecting to a host and selecting a server |
 | `readPreference`, `readPreferenceTags`, `readConcernLevel` | `primary` | |
 | `w`, `journal`, `wTimeoutMS` | the server's | write concern |
-| `retryReads`, `retryWrites` | on | |
+| `retryReads`, `retryWrites` | on | retry eligible operations once |
 | `compressors`, `zlibCompressionLevel` | off, 6 | `zstd`, `snappy` or `zlib`, best first, separated by commas |
 | `appName` | | shown in the server's logs |
 

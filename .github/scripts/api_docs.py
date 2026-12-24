@@ -141,7 +141,7 @@ def for_agents(pages):
     for name, text in [(p.name, p.read_text()) for p in (ROOT / "docs").glob("*.md")] + [(f"reference/{n}", t) for n, t in pages.items()]:
         head, body = re.match(r"---\n(.*?)\n---\n(.*)", text, re.S).groups()
         field = lambda key: (re.search(rf'^{key}: "?([^"\n]+)"?$', head, re.M) or ["", ""])[1]
-        body = re.sub(r"<!--.*?-->|\{% (?:end)?raw %\}|^\{: .*\}$|<a id=[^>]*></a>", "", body, flags=re.S | re.M)
+        body = re.sub(r"<!--.*?-->|\{% (?:end)?raw %\}|^\{: [^\n]*\}$|<a id=[^>]*></a>", "", body, flags=re.S | re.M)
         body = re.sub(r"<h2[^>]*>(.*?)</h2>", r"## \1", body)
         here = f"{site}/reference/" if name.startswith("reference/") else f"{site}/"
         body = re.sub(r"\]\((?!https?:|#)([^)]+)\)", lambda m: f"]({here}{m[1]})", body)
@@ -198,6 +198,13 @@ def main():
         problems = [f"docs/reference/{n} is out of date: run .github/scripts/api_docs.py" for n in sorted(want.keys() | have.keys()) if want.get(n) != have.get(n)]
         problems += [f"docs/{n} is out of date: run .github/scripts/api_docs.py" for n in extra if not (ROOT / "docs" / n).exists() or (ROOT / "docs" / n).read_text() != extra[n]]
         problems += [f"no test has this code from docs/{line}" for line in untested()]
+        full = extra["llms-full.txt"]
+        if full.count("```") % 2:
+            problems.append("llms-full.txt has an unclosed code block")
+        for guide in (ROOT / "docs").glob("*.md"):
+            for block in re.findall(r"^```.*?^```$", guide.read_text(), re.M | re.S):
+                if block not in full:
+                    problems.append(f"llms-full.txt is missing an example from {guide.name}")
         print("\n".join(problems) or "docs are up to date")
         return 1 if problems else 0
     OUT.mkdir(parents=True, exist_ok=True)

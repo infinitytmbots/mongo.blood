@@ -40,7 +40,7 @@ fn low_stock(books: mongo.Collection) -> Vec<str> needs { mongo.Io } fails { mon
 
 ### Read in place
 
-`next` copies each document out. When you need a few fields of many large documents, `advance` and `current` read them where they are:
+`next` decodes a document into an owned value. If you only need one field, `advance` and `current` let you read it directly from the current batch.
 
 ```rust
 fn total_sales(orders: mongo.Collection) -> i64 needs { mongo.Io } fails { mongo.Error, bson.Error } {
@@ -54,13 +54,11 @@ fn total_sales(orders: mongo.Collection) -> i64 needs { mongo.Io } fails { mongo
 }
 ```
 
-Reading one field of 20,000 documents this way took the client 0.3 ms instead of 16 ms on an Apple M5. The time for the server and the network stays the same, so ask for less with a `projection` first.
-
-A document is gone after the next `advance`. To keep it, call `cursor.current()?.to_document()?`.
+The borrowed document is valid until the next `advance`. To keep it, call `cursor.current()?.to_document()?`. To reduce the data sent by MongoDB, use a `projection` in the query.
 
 ## Insert
 
-`insert_one` returns the document's `_id`, and adds one if it has none. `insert_many` takes a list, and is far faster than many calls of `insert_one`.
+`insert_one` returns the document's `_id` and adds one if it has none. `insert_many` batches a list of documents into one or more requests.
 
 ## Update
 
@@ -71,7 +69,7 @@ fn restock(books: mongo.Collection, isbn: str) -> bool needs { mongo.Io } fails 
 }
 ```
 
-With `upsert`, the document is added if none matches:
+With `upsert`, MongoDB inserts the document if the filter matches nothing.
 
 ```rust
 fn save_title(books: mongo.Collection, isbn: str, title: str) -> bool needs { mongo.Io } fails { mongo.Error } {
@@ -81,7 +79,7 @@ fn save_title(books: mongo.Collection, isbn: str, title: str) -> bool needs { mo
 }
 ```
 
-An update must use operators. To replace a whole document, call `replace_one`.
+An update takes a document with operators or a list of pipeline stages. To replace a whole document, call `replace_one`.
 
 ## Many writes at once
 
@@ -120,7 +118,7 @@ Creating an index that already exists does nothing.
 
 ## Options without a field
 
-Options such as `collation` and `hint` go in `more`:
+Pass additional options such as `collation` and `hint` in `more`.
 
 ```rust
 fn find_title(books: mongo.Collection, title: str) -> Option<Book> needs { mongo.Io } fails { mongo.Error } {
@@ -129,14 +127,23 @@ fn find_title(books: mongo.Collection, title: str) -> Option<Book> needs { mongo
 }
 ```
 
-| Operation | Keys that `more` accepts |
+| Operation | Additional keys |
 |---|---|
 | `find`, `find_one` | `collation`, `hint`, `comment`, `let`, `min`, `max`, `allowDiskUse`, `returnKey`, `showRecordId`, `noCursorTimeout`, `allowPartialResults` |
 | `aggregate` | `collation`, `hint`, `comment`, `let`, `allowDiskUse`, `bypassDocumentValidation` |
-| Update and replace | `collation`, `hint`, `sort` |
+| Update and replacement | `collation`, `hint`, `sort` |
 | `find_one_and_*` | `collation`, `hint`, `comment`, `let`, `arrayFilters`, `bypassDocumentValidation` |
-| `create_index` | `collation`, `weights`, `sparse`, `hidden`, `wildcardProjection` and other index settings |
+| `create_index` | `collation`, `weights`, `sparse`, `hidden`, `wildcardProjection`, `default_language`, `language_override`, `textIndexVersion`, `2dsphereIndexVersion`, `bits`, `min`, `max`, `storageEngine`, `v`, `background` |
+| `create_collection` options | `capped`, `size`, `max`, `validator`, `validationLevel`, `validationAction`, `collation`, `timeseries`, `expireAfterSeconds`, `clusteredIndex`, `changeStreamPreAndPostImages`, `indexOptionDefaults`, `storageEngine`, `viewOn`, `pipeline`, `comment` |
+| `watch` | `startAfter`, `startAtOperationTime`, `fullDocumentBeforeChange`, `showExpandedEvents`, `fullDocument` |
 
-Any other key is an error, so `more` can't replace a filter.
+Duplicate or unsupported keys return `Error.Argument` before the driver sends the command. Server version and operation restrictions still apply. Choose only one starting position for a change stream.
 
-For commands without a method, use `Database.run_command`. It returns the raw reply, so check it for a `writeConcernError` yourself.
+Use `Database.run_command` only for trusted commands. It returns the raw reply, so check for operation-specific errors such as `writeConcernError`.
+
+## Write results
+
+- Keep the default acknowledged write concern for results and transactions. Counts, returned documents, management operations and pipelines ending in `$out` or `$merge` require acknowledgement. A failed write concern returns `Error.Write` even if the server already applied the write.
+- With `w=0`, `insert_one` and `insert_many` return local IDs only. For other unacknowledged writes use `bulk_write_unacknowledged` with `w=0` outside a session. The server sends no reply, so errors such as duplicate keys are invisible.
+- When a write needs several messages and stops after some went through, `Error.Write` has their counts in `result` and the reason in `interrupted`.
+- Large writes validate the input before dispatch. The driver can encode documents again to bound its buffers. Keep custom encoders deterministic.

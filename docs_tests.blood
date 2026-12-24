@@ -83,7 +83,7 @@ fn charge(payments: mongo.Collection, order: str) -> str needs { mongo.Io } {
     }
 }
 
-test "a new book is stored once" {
+test "a duplicate key reply is reported as already there" {
     provide { std.sys.Host } {
         let fake = mongo.Fake.new()?
         defer fake.close()
@@ -95,7 +95,7 @@ test "a new book is stored once" {
     }
 }
 
-test "a payment that may have gone through isn't repeated" {
+test "two lost replies leave the payment outcome unclear" {
     provide { std.sys.Host } {
         let fake = mongo.Fake.new()?
         defer fake.close()

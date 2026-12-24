@@ -18,7 +18,7 @@ fn next_sale(client: mongo.Client, after: Option<bson.Document>) -> Option<bson.
 }
 ```
 
-`.None` means nothing happened in that time. After a broken connection or a new primary, the stream carries on by itself.
+`.None` means no event arrived during the wait. For a resumable error, `next` attempts to reopen the cursor once in that call. If that fails, the caller receives the error.
 
 ## Choose what to see
 
@@ -41,6 +41,6 @@ fn count_new(books: mongo.Collection, wait_ms: u64) -> u64 needs { mongo.Io } fa
 
 Save `stream.resume_token()` once you have dealt with an event, and pass it as `resume_after` next time. If your program stops before it saves, it sees that event again, so handling one twice should do no harm.
 
-An event that doesn't fit your type stays in the queue. Read it with `next<bson.Document>` to see what it is.
+A typed decode failure leaves the event queued and the checkpoint unchanged. Read it with `next<bson.Document>` to inspect it. An empty batch can advance the checkpoint without delivering an event.
 
 When the collection is dropped or renamed, the stream ends and `next` fails with `Error.Closed`.
