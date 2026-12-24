@@ -4,7 +4,7 @@
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/
+Source: https://mongo.bloodpkgs.org/
 
 # mongo
 
@@ -12,7 +12,7 @@ This example connects to a local MongoDB server, inserts a document and reads it
 
 > **Not for production yet.** The driver uses Blood 0.0.21 for TLS and cryptography. Neither has been audited.
 
-Tests cover MongoDB 7.0 standalone servers and replica sets. Atlas, sharded clusters and other versions remain [unverified](https://infinitytmbots.github.io/mongo.blood/security-and-limits.html).
+Tests cover MongoDB 7.0 standalone servers and replica sets. Atlas, sharded clusters and other versions remain [unverified](https://mongo.bloodpkgs.org/security-and-limits.html).
 
 ## Install
 
@@ -66,19 +66,19 @@ Run `blood run`. On an empty database it prints `Ada was born in 1815`.
 
 ## Using the client in your app
 
-Share one [client](https://infinitytmbots.github.io/mongo.blood/connect.html) across tasks. Functions that use it declare `needs { mongo.Io }`. Blood requires you to close clients, cursors, sessions and change streams. Use `defer` where you create each one.
+Share one [client](https://mongo.bloodpkgs.org/connect.html) across tasks. Functions that use it declare `needs { mongo.Io }`. Blood requires you to close clients, cursors, sessions and change streams. Use `defer` where you create each one.
 
 Write MongoDB operators as raw strings like `r"$set"`. In a regular Blood string, `$name` inserts a variable.
 
-- [Query and update documents](https://infinitytmbots.github.io/mongo.blood/read-and-write.html)
-- [Run a transaction](https://infinitytmbots.github.io/mongo.blood/transactions.html) or [watch for changes](https://infinitytmbots.github.io/mongo.blood/change-streams.html)
-- [Decide whether to retry a write](https://infinitytmbots.github.io/mongo.blood/errors.html)
-- [Test with scripted server replies](https://infinitytmbots.github.io/mongo.blood/testing.html)
-- [Security and limits](https://infinitytmbots.github.io/mongo.blood/security-and-limits.html) and [API reference](https://infinitytmbots.github.io/mongo.blood/reference/)
+- [Query and update documents](https://mongo.bloodpkgs.org/read-and-write.html)
+- [Run a transaction](https://mongo.bloodpkgs.org/transactions.html) or [watch for changes](https://mongo.bloodpkgs.org/change-streams.html)
+- [Decide whether to retry a write](https://mongo.bloodpkgs.org/errors.html)
+- [Test with scripted server replies](https://mongo.bloodpkgs.org/testing.html)
+- [Security and limits](https://mongo.bloodpkgs.org/security-and-limits.html) and [API reference](https://mongo.bloodpkgs.org/reference/)
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/connect.html
+Source: https://mongo.bloodpkgs.org/connect.html
 
 # Connect
 
@@ -141,7 +141,7 @@ Unknown options don't stop the connection. They are listed in `Config.warnings`.
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/read-and-write.html
+Source: https://mongo.bloodpkgs.org/read-and-write.html
 
 # Read and write
 
@@ -288,7 +288,7 @@ Use `Database.run_command` only for trusted commands. It returns the raw reply, 
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/transactions.html
+Source: https://mongo.bloodpkgs.org/transactions.html
 
 # Transactions
 
@@ -336,7 +336,7 @@ fn commit_surely(session: mongo.Session) needs { mongo.Io } fails { mongo.Error 
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/change-streams.html
+Source: https://mongo.bloodpkgs.org/change-streams.html
 
 # Change streams
 
@@ -381,11 +381,11 @@ When the collection is dropped or renamed, the stream ends and `next` fails with
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/errors.html
+Source: https://mongo.bloodpkgs.org/errors.html
 
 # Errors
 
-Match `mongo.Error` or call a helper such as `is_duplicate_key()`. This example uses the [Book struct](https://infinitytmbots.github.io/mongo.blood/read-and-write.html) and handles a duplicate ISBN separately.
+Match `mongo.Error` or call a helper such as `is_duplicate_key()`. This example uses the [Book struct](https://mongo.bloodpkgs.org/read-and-write.html) and handles a duplicate ISBN separately.
 
 ```rust
 fn add_book(books: mongo.Collection, book: Book) -> str needs { mongo.Io } {
@@ -405,7 +405,7 @@ fn add_book(books: mongo.Collection, book: Book) -> str needs { mongo.Io } {
 | `Tls`, `Auth` | The server's certificate or the login was refused. |
 | `Server` | The server reported an error. `e.code()` gives MongoDB's number for it. |
 | `Write` | Some writes failed, or weren't confirmed as widely as you asked. `result` counts what went through. |
-| `UnknownCommit` | A transaction may have been committed. See [Transactions](https://infinitytmbots.github.io/mongo.blood/transactions.html). |
+| `UnknownCommit` | A transaction may have been committed. See [Transactions](https://mongo.bloodpkgs.org/transactions.html). |
 | `Bson` | A document didn't fit your type, or couldn't be written. |
 | `WriteDecode` | A `find_one_and_*` write succeeded, but the returned document didn't fit your type. Don't repeat the write. |
 | `Protocol` | The server sent something that isn't valid. |
@@ -433,17 +433,17 @@ If a batch stops partway through, inspect `Error.Write`. Its `result` counts com
 
 ## Retries
 
-The driver can retry an eligible read or acknowledged write once. Retrying a sent write requires server support. Multi-document updates and deletes are ineligible. Set `retryReads=false` or `retryWrites=false` to disable the corresponding retries. [Transactions](https://infinitytmbots.github.io/mongo.blood/transactions.html) have separate retry rules.
+The driver can retry an eligible read or acknowledged write once. Retrying a sent write requires server support. Multi-document updates and deletes are ineligible. Set `retryReads=false` or `retryWrites=false` to disable the corresponding retries. [Transactions](https://mongo.bloodpkgs.org/transactions.html) have separate retry rules.
 
 > Errors from the server can contain data, such as the value of a duplicate key. Don't show them to your users.
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/testing.html
+Source: https://mongo.bloodpkgs.org/testing.html
 
 # Test your app without a server
 
-Use `mongo.Fake` to test how your code responds to a server error. Here the second insert gets a scripted duplicate key error. The example uses [`Book`](https://infinitytmbots.github.io/mongo.blood/read-and-write.html) and [`add_book`](https://infinitytmbots.github.io/mongo.blood/errors.html).
+Use `mongo.Fake` to test how your code responds to a server error. Here the second insert gets a scripted duplicate key error. The example uses [`Book`](https://mongo.bloodpkgs.org/read-and-write.html) and [`add_book`](https://mongo.bloodpkgs.org/errors.html).
 
 ```rust
 test "a duplicate key reply is reported as already there" {
@@ -486,7 +486,7 @@ By default inserts succeed, transactions commit and change streams wait without 
 
 ## Failures
 
-Script two lost replies to exercise the [`charge` example](https://infinitytmbots.github.io/mongo.blood/errors.html). The first triggers the driver's retry. The second leaves the outcome uncertain.
+Script two lost replies to exercise the [`charge` example](https://mongo.bloodpkgs.org/errors.html). The first triggers the driver's retry. The second leaves the outcome uncertain.
 
 ```rust
 test "two lost replies leave the payment outcome unclear" {
@@ -511,7 +511,7 @@ test "two lost replies leave the payment outcome unclear" {
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/security-and-limits.html
+Source: https://mongo.bloodpkgs.org/security-and-limits.html
 
 # Security and limits
 
@@ -547,11 +547,11 @@ Extract typed values from incoming requests and build filters yourself. A user-s
 
 The driver checks servers during operations. The first operation after a failure can take longer while it discovers the new primary. `mongodb+srv://` reads name servers from `/etc/resolv.conf` and does not work on Windows.
 
-An [operation deadline](https://infinitytmbots.github.io/mongo.blood/connect.html#options) covers server selection, pool checkout, network I/O, retries and all batches of a single write. A cursor uses a separate deadline for each batch. Synchronous system DNS, local computation and application callbacks can run past the deadline.
+An [operation deadline](https://mongo.bloodpkgs.org/connect.html#options) covers server selection, pool checkout, network I/O, retries and all batches of a single write. A cursor uses a separate deadline for each batch. Synchronous system DNS, local computation and application callbacks can run past the deadline.
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/reference/changestream.html
+Source: https://mongo.bloodpkgs.org/reference/changestream.html
 
 # ChangeStream
 
@@ -620,7 +620,7 @@ Options for `watch`.
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/reference/client.html
+Source: https://mongo.bloodpkgs.org/reference/client.html
 
 # Client
 
@@ -646,7 +646,7 @@ let users = client.collection("app", "users")
 pub fn Client.connect(url: str) -> Client needs { Io } fails { Error }
 ```
 
-Connects with a `mongodb://` connection string. See [`Client.connect_with`](https://infinitytmbots.github.io/mongo.blood/reference/client.html#client-connect-with).
+Connects with a `mongodb://` connection string. See [`Client.connect_with`](https://mongo.bloodpkgs.org/reference/client.html#client-connect-with).
 
 ## Client.connect_with
 
@@ -698,7 +698,7 @@ Starts a session. Fails with `Error.Unsupported` if the servers have none.
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/reference/collection.html
+Source: https://mongo.bloodpkgs.org/reference/collection.html
 
 # Collection
 
@@ -786,7 +786,7 @@ pub fn Collection.insert_many<T: bson.Encode>(c: Collection, documents: [T]) -> 
 ```
 
 Inserts documents in order and returns their `_id`s. Stops at the first that fails, with
-`Error.Write`. To try all of them, use [`Collection.bulk_write`](https://infinitytmbots.github.io/mongo.blood/reference/collection.html#collection-bulk-write).
+`Error.Write`. To try all of them, use [`Collection.bulk_write`](https://mongo.bloodpkgs.org/reference/collection.html#collection-bulk-write).
 
 ## Collection.update_one
 
@@ -803,7 +803,7 @@ or is a list of pipeline stages.
 pub fn Collection.update_many<U: bson.Encode>(c: Collection, filter: bson.Document, update: U, options: UpdateOptions = UpdateOptions {}) -> UpdateResult from {} needs { Io } fails { Error }
 ```
 
-Changes every document that matches. See [`Collection.update_one`](https://infinitytmbots.github.io/mongo.blood/reference/collection.html#collection-update-one).
+Changes every document that matches. See [`Collection.update_one`](https://mongo.bloodpkgs.org/reference/collection.html#collection-update-one).
 
 ## Collection.replace_one
 
@@ -940,7 +940,7 @@ pub struct FindOptions {
 }
 ```
 
-Options for [`Collection.find`](https://infinitytmbots.github.io/mongo.blood/reference/collection.html#collection-find) and [`Collection.find_one`](https://infinitytmbots.github.io/mongo.blood/reference/collection.html#collection-find-one). Empty documents and zeros mean "not set".
+Options for [`Collection.find`](https://mongo.bloodpkgs.org/reference/collection.html#collection-find) and [`Collection.find_one`](https://mongo.bloodpkgs.org/reference/collection.html#collection-find-one). Empty documents and zeros mean "not set".
 
 ## AggregateOptions
 
@@ -1026,7 +1026,7 @@ pub enum Write {
 }
 ```
 
-One write of a [`Collection.bulk_write`](https://infinitytmbots.github.io/mongo.blood/reference/collection.html#collection-bulk-write).
+One write of a [`Collection.bulk_write`](https://mongo.bloodpkgs.org/reference/collection.html#collection-bulk-write).
 
 ## BulkOptions
 
@@ -1040,7 +1040,7 @@ pub struct BulkOptions {
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/reference/config.html
+Source: https://mongo.bloodpkgs.org/reference/config.html
 
 # Config
 
@@ -1095,7 +1095,7 @@ pub struct Config {
 }
 ```
 
-Everything a [`Client`](https://infinitytmbots.github.io/mongo.blood/reference/client.html#client) can be told. Every field but `hosts` has a default.
+Everything a [`Client`](https://mongo.bloodpkgs.org/reference/client.html#client) can be told. Every field but `hosts` has a default.
 
 ## Config.from_url
 
@@ -1115,7 +1115,7 @@ fail with `Error.Unsupported` instead.
 pub fn Config.validate(c: Config) fails { Error }
 ```
 
-Checks settings against each other. [`Client.connect_with`](https://infinitytmbots.github.io/mongo.blood/reference/client.html#client-connect-with) does this for you.
+Checks settings against each other. [`Client.connect_with`](https://mongo.bloodpkgs.org/reference/client.html#client-connect-with) does this for you.
 
 ## Mechanism
 
@@ -1235,7 +1235,7 @@ One server.
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/reference/cursor.html
+Source: https://mongo.bloodpkgs.org/reference/cursor.html
 
 # Cursor
 
@@ -1284,7 +1284,7 @@ Moves to the next document, fetching more if needed. `false` means there are no 
 pub fn Cursor.current(c: Cursor) -> bson.RawDocument from { c } fails { Error }
 ```
 
-The document that [`Cursor.advance`](https://infinitytmbots.github.io/mongo.blood/reference/cursor.html#cursor-advance) moved to, in place. Nothing is copied, and only the fields
+The document that [`Cursor.advance`](https://mongo.bloodpkgs.org/reference/cursor.html#cursor-advance) moved to, in place. Nothing is copied, and only the fields
 you look at are checked. It is gone after the next `advance`.
 
 ## Cursor.all
@@ -1305,7 +1305,7 @@ Tells the server that the rest isn't needed.
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/reference/database.html
+Source: https://mongo.bloodpkgs.org/reference/database.html
 
 # Database
 
@@ -1363,11 +1363,11 @@ Deletes the database and everything in it.
 pub fn Database.watch(d: Database, pipeline: Vec<bson.Document>, options: WatchOptions = WatchOptions {}) -> ChangeStream from { d } needs { Io } fails { Error }
 ```
 
-Watches every collection of this database. See [`Collection.watch`](https://infinitytmbots.github.io/mongo.blood/reference/collection.html#collection-watch).
+Watches every collection of this database. See [`Collection.watch`](https://mongo.bloodpkgs.org/reference/collection.html#collection-watch).
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/reference/error.html
+Source: https://mongo.bloodpkgs.org/reference/error.html
 
 # Error
 
@@ -1533,7 +1533,7 @@ A document added by an upsert.
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/reference/fake.html
+Source: https://mongo.bloodpkgs.org/reference/fake.html
 
 # Fake
 
@@ -1546,7 +1546,7 @@ pub struct Fake {
 A server that answers what you tell it to, and remembers what it was asked. It needs no network
 and no MongoDB.
 
-Your code gets a real [`Client`](https://infinitytmbots.github.io/mongo.blood/reference/client.html#client), so cursors, retries and transactions behave as they do in
+Your code gets a real [`Client`](https://mongo.bloodpkgs.org/reference/client.html#client), so cursors, retries and transactions behave as they do in
 production. The fake doesn't store documents or understand queries: it can't tell you if a
 filter is right, only that it was sent. It always acts as a replica set, so transactions and
 change streams work here even if your server is a standalone one that refuses them.
@@ -1616,7 +1616,7 @@ pub enum FakeReply {
 }
 ```
 
-What a [`Fake`](https://infinitytmbots.github.io/mongo.blood/reference/fake.html#fake) answers to one command.
+What a [`Fake`](https://mongo.bloodpkgs.org/reference/fake.html#fake) answers to one command.
 
 ## SentCommand.name
 
@@ -1636,11 +1636,11 @@ pub struct SentCommand {
 }
 ```
 
-A command that a [`Fake`](https://infinitytmbots.github.io/mongo.blood/reference/fake.html#fake) received.
+A command that a [`Fake`](https://mongo.bloodpkgs.org/reference/fake.html#fake) received.
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/reference/session.html
+Source: https://mongo.bloodpkgs.org/reference/session.html
 
 # Session
 
@@ -1652,7 +1652,7 @@ pub struct Session {
 
 Operations that see each other's effects, and that can form a transaction.
 
-Use the collections that [`Session.collection`](https://infinitytmbots.github.io/mongo.blood/reference/session.html#session-collection) returns: operations on other collections
+Use the collections that [`Session.collection`](https://mongo.bloodpkgs.org/reference/session.html#session-collection) returns: operations on other collections
 aren't part of the session. A session serves one task at a time.
 
 ## Session.database
@@ -1677,7 +1677,7 @@ A collection whose operations are part of this session.
 pub fn Session.begin(s: Session) fails { Error }
 ```
 
-Begins a transaction. It needs a replica set, and ends with [`Session.commit`](https://infinitytmbots.github.io/mongo.blood/reference/session.html#session-commit) or [`Session.abort`](https://infinitytmbots.github.io/mongo.blood/reference/session.html#session-abort).
+Begins a transaction. It needs a replica set, and ends with [`Session.commit`](https://mongo.bloodpkgs.org/reference/session.html#session-commit) or [`Session.abort`](https://mongo.bloodpkgs.org/reference/session.html#session-abort).
 
 ## Session.commit
 
@@ -1729,7 +1729,7 @@ A failure raised with `?` directly in the block undoes everything too, but isn't
 
 ---
 
-Source: https://infinitytmbots.github.io/mongo.blood/reference/package.html
+Source: https://mongo.bloodpkgs.org/reference/package.html
 
 # Package
 

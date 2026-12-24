@@ -16,7 +16,6 @@ jobs:
       matrix:
         include:
           - name: Linux
-            os: ubuntu-24.04
             run: |
               python3 .github/scripts/api_docs.py --check
               blood check
@@ -25,24 +24,14 @@ jobs:
               blood test --show-output
               blood test --asan conn_tests.blood wire_tests.blood dns_tests.blood scram_tests.blood command_tests.blood uri_tests.blood topology_tests.blood
               MONGO_TEST_DNS=1 blood test --timeout 100 -k 'official SRV' --show-output
-          - name: macOS
-            os: macos-15
-            run: |
-              python3 .github/scripts/api_docs.py --check
-              blood check
-              blood lint *.blood internal/*.blood
-              test -d "$MONGODB_SPECS/source/uri-options/tests"
-              blood test --show-output
           - name: Replica set, faults and compression
-            os: ubuntu-24.04
             run: |
               bash .github/scripts/integration.sh replica
           - name: Failover, TLS and SCRAM
-            os: ubuntu-24.04
             run: |
               bash .github/scripts/integration.sh failover
               bash .github/scripts/integration.sh tls
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       BLOOD_VERSION: 0.0.21 # Keep in step with `toolchain` in package.blood.

@@ -2,8 +2,8 @@ title: "mongo: MongoDB client for Blood"
 description: "mongo is a MongoDB client for the Blood programming language, with transactions, change streams, connection pooling and replica set failover."
 remote_theme: just-the-docs/just-the-docs@v0.12.0
 plugins: [jekyll-remote-theme, jekyll-seo-tag, jekyll-sitemap]
-url: https://infinitytmbots.github.io
-baseurl: /mongo.blood
+url: https://mongo.bloodpkgs.org
+baseurl: ""
 color_scheme: blood
 defaults:
   - scope: { path: "" }
@@ -11,7 +11,7 @@ defaults:
 heading_anchors: true
 aux_links:
   GitHub: https://github.com/infinitytmbots/mongo.blood
-  bson: https://infinitytmbots.github.io/bson.blood/
+  bson: https://bson.bloodpkgs.org/
 callouts:
   warning: { title: Warning, color: red }
   note: { title: Note, color: grey-dk }
