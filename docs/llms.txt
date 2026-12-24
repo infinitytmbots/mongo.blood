@@ -9,11 +9,11 @@ Everything in one file: https://infinitytmbots.github.io/mongo.blood/llms-full.t
 - [Get started](https://infinitytmbots.github.io/mongo.blood/): Install the MongoDB client for the Blood programming language, connect to a server, and insert and find your first document.
 - [Connect](https://infinitytmbots.github.io/mongo.blood/connect.html): Connect Blood to MongoDB: connection strings, TLS, connection pooling, time limits, compression and every supported option.
 - [Read and write](https://infinitytmbots.github.io/mongo.blood/read-and-write.html): Find, insert, update, upsert, bulk write, aggregate and index MongoDB documents from Blood, with your own structs.
-- [Transactions](https://infinitytmbots.github.io/mongo.blood/transactions.html): Run MongoDB transactions in Blood that commit, undo and retry by themselves, and handle an uncertain commit safely.
+- [Transactions](https://infinitytmbots.github.io/mongo.blood/transactions.html): Run a MongoDB transaction in Blood and distinguish a retry of the whole transaction from a retry of its commit.
 - [Change streams](https://infinitytmbots.github.io/mongo.blood/change-streams.html): Watch a MongoDB collection or database for live changes in Blood, filter events, and resume after a restart.
 - [Errors](https://infinitytmbots.github.io/mongo.blood/errors.html): What each mongo.Error means in Blood, how to spot duplicate keys, and which MongoDB operations are retried.
 - [Testing](https://infinitytmbots.github.io/mongo.blood/testing.html): Test Blood code that uses MongoDB without a server: script replies with mongo.Fake, check what was sent, and simulate lost connections.
-- [Security and limits](https://infinitytmbots.github.io/mongo.blood/security-and-limits.html): Security advice for the Blood MongoDB client, and what it does not support yet: TLS 1.2, X.509, GridFS and more.
+- [Security and limits](https://infinitytmbots.github.io/mongo.blood/security-and-limits.html): MongoDB versions tested with Blood, TLS and login requirements, and unsupported driver features.
 
 ## Reference
 

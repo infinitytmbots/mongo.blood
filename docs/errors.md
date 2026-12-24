@@ -6,7 +6,7 @@ nav_order: 6
 
 # Errors
 
-Everything fails with `mongo.Error`. Printing one gives a sentence for people.
+Match `mongo.Error` or call a helper such as `is_duplicate_key()`. This example uses the [Book struct](read-and-write.html) and handles a duplicate ISBN separately.
 
 ```rust
 fn add_book(books: mongo.Collection, book: Book) -> str needs { mongo.Io } {
@@ -34,7 +34,7 @@ fn add_book(books: mongo.Collection, book: Book) -> str needs { mongo.Io } {
 
 ## Did it happen?
 
-A failed write may have happened all the same: the server did the work, and the connection broke before it could say so. Ask before you repeat something that must not happen twice.
+If MongoDB applies a write and the connection drops before the reply arrives, repeating that write can change the data twice. Check `is_outcome_unknown()` and reconcile the result before retrying.
 
 ```rust
 fn charge(payments: mongo.Collection, order: str) -> str needs { mongo.Io } {
@@ -50,11 +50,11 @@ fn charge(payments: mongo.Collection, order: str) -> str needs { mongo.Io } {
 
 `is_outcome_unknown` is false only when the write certainly didn't happen, or when the error says exactly what did. Inside a transaction, only the commit counts.
 
-A write that needs several messages can stop halfway. Then the error is `Write`: `result` counts what went through, and `interrupted` says what ended it.
+If a batch stops partway through, inspect `Error.Write`. Its `result` counts completed writes and `interrupted` records the cause.
 
 ## Retries
 
-A read, or a write to one document, is tried once more after a broken connection. The server makes sure such a write happens only once. Writes to many documents aren't repeated, because that wouldn't be safe. Turn this off with `retryReads=false` and `retryWrites=false`.
+The driver can retry an eligible read or acknowledged write once. Retrying a sent write requires server support. Multi-document updates and deletes are ineligible. Set `retryReads=false` or `retryWrites=false` to disable the corresponding retries. [Transactions](transactions.html) have separate retry rules.
 
 {: .note }
 > Errors from the server can contain data, such as the value of a duplicate key. Don't show them to your users.

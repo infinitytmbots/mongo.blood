@@ -1,20 +1,53 @@
 name: ci
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_dispatch: # Adds a "Run workflow" button under Actions.
+# A new push to a pull request stops the run of the one before.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   test:
+    name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        include:
+          - name: Linux
+            os: ubuntu-24.04
+            run: |
+              python3 .github/scripts/api_docs.py --check
+              blood check
+              blood lint *.blood internal/*.blood
+              test -d "$MONGODB_SPECS/source/uri-options/tests"
+              blood test --show-output
+              blood test --asan conn_tests.blood wire_tests.blood dns_tests.blood scram_tests.blood command_tests.blood uri_tests.blood topology_tests.blood
+              MONGO_TEST_DNS=1 blood test --timeout 100 -k 'official SRV' --show-output
+          - name: macOS
+            os: macos-15
+            run: |
+              python3 .github/scripts/api_docs.py --check
+              blood check
+              blood lint *.blood internal/*.blood
+              test -d "$MONGODB_SPECS/source/uri-options/tests"
+              blood test --show-output
+          - name: Replica set, faults and compression
+            os: ubuntu-24.04
+            run: |
+              bash .github/scripts/integration.sh replica
+          - name: Failover, TLS and SCRAM
+            os: ubuntu-24.04
+            run: |
+              bash .github/scripts/integration.sh failover
+              bash .github/scripts/integration.sh tls
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
-      BLOOD_VERSION: 0.0.19 # Keep in step with `toolchain` in package.blood.
+      BLOOD_VERSION: 0.0.21 # Keep in step with `toolchain` in package.blood.
+      BLOOD_NO_VERDICT_CACHE: '1'
+      MONGODB_SPECS: ${{ github.workspace }}/.mongodb-specs
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,35 +65,4 @@ jobs:
           path: .mongodb-specs
           persist-credentials: false
       - run: blood pkg lock
-      - run: python3 .github/scripts/api_docs.py --check
-      - run: blood check
-      - run: blood lint *.blood internal/*.blood
-      - name: Test with pinned fixtures
-        env:
-          MONGODB_SPECS: ${{ github.workspace }}/.mongodb-specs
-          BLOOD_NO_VERDICT_CACHE: '1'
-        run: |
-          test -d "$MONGODB_SPECS/source/uri-options/tests"
-          blood test --show-output
-      - name: Native parser checks
-        if: runner.os == 'Linux'
-        env:
-          MONGODB_SPECS: ${{ github.workspace }}/.mongodb-specs
-          BLOOD_NO_VERDICT_CACHE: '1'
-        run: blood test --asan conn_tests.blood wire_tests.blood dns_tests.blood scram_tests.blood command_tests.blood uri_tests.blood topology_tests.blood
-      - name: Resolve public DNS fixtures
-        if: runner.os == 'Linux'
-        env:
-          MONGODB_SPECS: ${{ github.workspace }}/.mongodb-specs
-          BLOOD_NO_VERDICT_CACHE: '1'
-          MONGO_TEST_DNS: '1'
-        run: blood test --timeout 100 -k 'official SRV' --show-output
-      - name: Replica set, fault injection and compression
-        if: runner.os == 'Linux'
-        run: bash .github/scripts/integration.sh replica
-      - name: Election and secondary reads
-        if: runner.os == 'Linux'
-        run: bash .github/scripts/integration.sh failover
-      - name: TLS and SCRAM
-        if: runner.os == 'Linux'
-        run: bash .github/scripts/integration.sh tls
+      - run: ${{ matrix.run }}

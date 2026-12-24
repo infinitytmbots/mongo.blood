@@ -7,28 +7,29 @@ permalink: /
 
 # mongo
 
-A MongoDB client for the [Blood](https://blood-lang.org) programming language. It connects to servers and replica sets, and reads and writes documents as [bson](https://infinitytmbots.github.io/bson.blood/) or as your own structs.
+This example connects to a local MongoDB server, inserts a document and reads it back with [bson](https://infinitytmbots.github.io/bson.blood/).
 
 {: .warning }
-> Not for production yet. Blood is early pre-alpha, and its cryptography and TLS, which this package relies on, are unaudited.
-> This version is built and tested with Blood 0.0.19 and MongoDB 7.0.
+> **Not for production yet.** The driver uses Blood 0.0.21 for TLS and cryptography. Neither has been audited.
+
+Tests cover MongoDB 7.0 standalone servers and replica sets. Atlas, sharded clusters and other versions remain [unverified](security-and-limits.html).
 
 ## Install
 
-Start a server to try things out:
+Start a temporary server on loopback. Keep this terminal open while you run the example.
 
 ```sh
 docker run --rm -p 127.0.0.1:27017:27017 mongo:7
 ```
 
-Put this in your `package.blood`, then run `blood pkg lock`. The `caps` and `grants` let the client use the network.
+In another terminal, put the following in `package.blood` and run `blood pkg lock`. The driver uses filesystem access for trusted certificates and SRV name server settings.
 
 ```rust
 Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.0" } }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.1" } }
         Dep {
             name: "mongo"
             source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.2.0" }
@@ -43,6 +44,8 @@ Package {
 ```
 
 ## First program
+
+Save this as `main.blood`. Each run inserts a document into `app.people`.
 
 ```rust
 namespace app
@@ -59,21 +62,16 @@ pub fn main() fails { std.sys.IoError, mongo.Error, bson.Error } {
 }
 ```
 
-It prints `Ada was born in 1815`.
+Run `blood run`. On an empty database it prints `Ada was born in 1815`.
 
-## Three things to know
+## Using the client in your app
 
-- Functions that use the client declare `needs { mongo.Io }`.
-- Write operators as `r"$set"`. In an ordinary Blood string, `$name` inserts a variable.
-- Clients, cursors, sessions and change streams must be closed. Forgetting is a compile error, and `defer x.close()` takes care of it.
+Share one [client](connect.html) across tasks. Functions that use it declare `needs { mongo.Io }`. Blood requires you to close clients, cursors, sessions and change streams. Use `defer` where you create each one.
 
-## Where next
+Write MongoDB operators as raw strings like `r"$set"`. In a regular Blood string, `$name` inserts a variable.
 
-- [Connect](connect.html): connection strings, TLS and settings
-- [Read and write](read-and-write.html): queries, updates, structs and indexes
-- [Transactions](transactions.html)
-- [Change streams](change-streams.html): live updates
-- [Errors](errors.html)
-- [Testing](testing.html): test your app without a server
-- [Security and limits](security-and-limits.html): read this before you deploy
-- [Reference](reference/): every public function and type
+- [Query and update documents](read-and-write.html)
+- [Run a transaction](transactions.html) or [watch for changes](change-streams.html)
+- [Decide whether to retry a write](errors.html)
+- [Test with scripted server replies](testing.html)
+- [Security and limits](security-and-limits.html) and [API reference](reference/)

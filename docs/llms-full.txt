@@ -8,28 +8,73 @@ Source: https://infinitytmbots.github.io/mongo.blood/
 
 # mongo
 
-A MongoDB client for the [Blood](https://blood-lang.org) programming language. It connects to servers and replica sets, and reads and writes documents as [bson](https://infinitytmbots.github.io/bson.blood/) or as your own structs.
+This example connects to a local MongoDB server, inserts a document and reads it back with [bson](https://infinitytmbots.github.io/bson.blood/).
 
+> **Not for production yet.** The driver uses Blood 0.0.21 for TLS and cryptography. Neither has been audited.
+
+Tests cover MongoDB 7.0 standalone servers and replica sets. Atlas, sharded clusters and other versions remain [unverified](https://infinitytmbots.github.io/mongo.blood/security-and-limits.html).
+
+## Install
+
+Start a temporary server on loopback. Keep this terminal open while you run the example.
+
+```sh
+docker run --rm -p 127.0.0.1:27017:27017 mongo:7
 ```
 
-It prints `Ada was born in 1815`.
+In another terminal, put the following in `package.blood` and run `blood pkg lock`. The driver uses filesystem access for trusted certificates and SRV name server settings.
 
-## Three things to know
+```rust
+Package {
+    name: "app"
+    entry: "app.main"
+    deps: [
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.1" } }
+        Dep {
+            name: "mongo"
+            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.2.0" }
+            caps: [.Clock, .Fs, .Net, .Random]
+        }
+    ]
+    grants: [
+        Grant { via: ["mongo", "tls"], caps: [.Fs] }
+        Grant { via: ["mongo", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
 
-- Functions that use the client declare `needs { mongo.Io }`.
-- Write operators as `r"$set"`. In an ordinary Blood string, `$name` inserts a variable.
-- Clients, cursors, sessions and change streams must be closed. Forgetting is a compile error, and `defer x.close()` takes care of it.
+## First program
 
-## Where next
+Save this as `main.blood`. Each run inserts a document into `app.people`.
 
-- [Connect](https://infinitytmbots.github.io/mongo.blood/connect.html): connection strings, TLS and settings
-- [Read and write](https://infinitytmbots.github.io/mongo.blood/read-and-write.html): queries, updates, structs and indexes
-- [Transactions](https://infinitytmbots.github.io/mongo.blood/transactions.html)
-- [Change streams](https://infinitytmbots.github.io/mongo.blood/change-streams.html): live updates
-- [Errors](https://infinitytmbots.github.io/mongo.blood/errors.html)
-- [Testing](https://infinitytmbots.github.io/mongo.blood/testing.html): test your app without a server
-- [Security and limits](https://infinitytmbots.github.io/mongo.blood/security-and-limits.html): read this before you deploy
-- [Reference](https://infinitytmbots.github.io/mongo.blood/reference/): every public function and type
+```rust
+namespace app
+
+pub fn main() fails { std.sys.IoError, mongo.Error, bson.Error } {
+    provide { std.sys.Host } {
+        let client = mongo.Client.connect("mongodb://localhost:27017")?
+        defer client.close()
+        let people = client.collection("app", "people")
+        people.insert_one(bson.doc().with("name", "Ada").with("born", 1815i32))?
+        let found: Option<bson.Document> = people.find_one(bson.doc().with("name", "Ada"))?
+        if found is .Some(ada) { std.sys.Stdio.write_out("${ada.get<str>("name")?} was born in ${ada.get<i32>("born")?}\n")? }
+    }
+}
+```
+
+Run `blood run`. On an empty database it prints `Ada was born in 1815`.
+
+## Using the client in your app
+
+Share one [client](https://infinitytmbots.github.io/mongo.blood/connect.html) across tasks. Functions that use it declare `needs { mongo.Io }`. Blood requires you to close clients, cursors, sessions and change streams. Use `defer` where you create each one.
+
+Write MongoDB operators as raw strings like `r"$set"`. In a regular Blood string, `$name` inserts a variable.
+
+- [Query and update documents](https://infinitytmbots.github.io/mongo.blood/read-and-write.html)
+- [Run a transaction](https://infinitytmbots.github.io/mongo.blood/transactions.html) or [watch for changes](https://infinitytmbots.github.io/mongo.blood/change-streams.html)
+- [Decide whether to retry a write](https://infinitytmbots.github.io/mongo.blood/errors.html)
+- [Test with scripted server replies](https://infinitytmbots.github.io/mongo.blood/testing.html)
+- [Security and limits](https://infinitytmbots.github.io/mongo.blood/security-and-limits.html) and [API reference](https://infinitytmbots.github.io/mongo.blood/reference/)
 
 ---
 
@@ -37,7 +82,7 @@ Source: https://infinitytmbots.github.io/mongo.blood/connect.html
 
 # Connect
 
-`Client.connect` takes a connection string, and checks that a server answers and accepts the login.
+`Client.connect` checks that a server answers and, if you supply credentials, that the login succeeds.
 
 ```text
 mongodb://localhost:27017
@@ -46,25 +91,49 @@ mongodb://a.example.com,b.example.com,c.example.com/?replicaSet=rs0&tls=true
 mongodb+srv://user:password@cluster.example.com/shop
 ```
 
-Characters such as `@`, `:` and `/` in a password must be percent-encoded: `p@ss` becomes `p%40ss`.
+Percent-encode characters such as `@`, `:` and `/` in the password. For example, write `p@ss` as `p%40ss`.
 
+> `mongodb://` is plain text unless you add `tls=true`. `mongodb+srv://` uses TLS by default.
+
+## One client for the whole app
+
+Create one client and share its connection pool across tasks. Here each task counts documents in a different collection.
+
+```rust
+fn count_all(client: mongo.Client, names: Vec<str>) -> Vec<Result<u64, mongo.Error>> needs { mongo.Io, std.tasks.Tasks } {
+    std.tasks.par_map(names, { name => try client.collection("shop", name).count_documents(bson.doc()) })
+}
+```
+
+## Settings in code
+
+Read a connection string into a `Config`, change it, and connect.
+
+```rust
+fn connect_carefully(url: str) -> mongo.Client needs { mongo.Io } fails { mongo.Error } {
+    let config = mongo.Config.from_url(url)?
+    config.app_name = "checkout"
+    config.timeout_ms = 5_000
+    config.compressors = [.Zstd]
+    mongo.Client.connect_with(config)?
+}
 ```
 
 Set `timeout_ms`. Without it, an operation can wait for as long as the server stays silent.
 
 ## Options
 
-| Option | Default | |
+| Option | Default | Purpose |
 |---|---|---|
-| `tls`, `tlsCAFile` | off, system | encrypt, and trust this PEM file instead of the system's authorities |
+| `tls`, `tlsCAFile` | off for `mongodb://`, on for `mongodb+srv://`, system CAs | enable TLS and optionally select a PEM trust file |
 | `authSource`, `authMechanism` | the database in the URL or `admin`, strongest offered | `SCRAM-SHA-256` or `SCRAM-SHA-1` |
 | `replicaSet`, `directConnection` | | require this set, or use exactly this server |
 | `maxPoolSize`, `maxIdleTimeMS` | 100, no limit | connections per server |
-| `timeoutMS` | no limit | for each operation, with its retries |
-| `connectTimeoutMS`, `serverSelectionTimeoutMS` | 10 s, 30 s | |
+| `timeoutMS` | no limit | deadline for one operation including retries, or for one cursor batch |
+| `connectTimeoutMS`, `serverSelectionTimeoutMS` | 10 s, 30 s | limits for connecting to a host and selecting a server |
 | `readPreference`, `readPreferenceTags`, `readConcernLevel` | `primary` | |
 | `w`, `journal`, `wTimeoutMS` | the server's | write concern |
-| `retryReads`, `retryWrites` | on | |
+| `retryReads`, `retryWrites` | on | retry eligible operations once |
 | `compressors`, `zlibCompressionLevel` | off, 6 | `zstd`, `snappy` or `zlib`, best first, separated by commas |
 | `appName` | | shown in the server's logs |
 
@@ -105,19 +174,117 @@ fn low_stock(books: mongo.Collection) -> Vec<str> needs { mongo.Io } fails { mon
 
 `books.find(filter)?.all<Book>()?` reads everything into a list and closes the cursor.
 
+> Keep a collection in a variable before you call `find`, `aggregate` or `watch` on it. The cursor borrows it.
+
+### Read in place
+
+`next` decodes a document into an owned value. If you only need one field, `advance` and `current` let you read it directly from the current batch.
+
+```rust
+fn total_sales(orders: mongo.Collection) -> i64 needs { mongo.Io } fails { mongo.Error, bson.Error } {
+    let cursor = orders.find(bson.doc())?
+    defer cursor.close()
+    let sum: i64 = 0
+    while cursor.advance()? {
+        if cursor.current()?.get("total")? is .Some(total) { sum += total.as_i64() ?? 0 }
+    }
+    sum
+}
 ```
 
-| Operation | Keys that `more` accepts |
+The borrowed document is valid until the next `advance`. To keep it, call `cursor.current()?.to_document()?`. To reduce the data sent by MongoDB, use a `projection` in the query.
+
+## Insert
+
+`insert_one` returns the document's `_id` and adds one if it has none. `insert_many` batches a list of documents into one or more requests.
+
+## Update
+
+```rust
+fn restock(books: mongo.Collection, isbn: str) -> bool needs { mongo.Io } fails { mongo.Error } {
+    let r = books.update_one(bson.doc().with("_id", isbn), bson.doc().with(r"$inc", bson.doc().with("stock", 10i32)))?
+    r.matched == 1
+}
+```
+
+With `upsert`, MongoDB inserts the document if the filter matches nothing.
+
+```rust
+fn save_title(books: mongo.Collection, isbn: str, title: str) -> bool needs { mongo.Io } fails { mongo.Error } {
+    let change = bson.doc().with(r"$set", bson.doc().with("title", title))
+    let r = books.update_one(bson.doc().with("_id", isbn), change, mongo.UpdateOptions { upsert: true })?
+    r.upserted_id is .Some(_)
+}
+```
+
+An update takes a document with operators or a list of pipeline stages. To replace a whole document, call `replace_one`.
+
+## Many writes at once
+
+```rust
+fn tidy(books: mongo.Collection) -> mongo.BulkResult needs { mongo.Io } fails { mongo.Error } {
+    let sold_out = bson.doc().with("stock", 0i32)
+    books.bulk_write([
+        .UpdateMany { filter: sold_out.clone(), update: bson.doc().with(r"$set", bson.doc().with("hidden", true)), upsert: false },
+        .DeleteMany { filter: bson.doc().with("retired", true) },
+    ])?
+}
+```
+
+Writes run in order and stop at the first error. With `BulkOptions { ordered: false }`, all of them are tried.
+
+## Aggregate
+
+```rust
+fn total_stock(books: mongo.Collection) -> i64 needs { mongo.Io } fails { mongo.Error, bson.Error } {
+    let group = bson.doc().with("_id", bson.Value.Null).with("total", bson.doc().with(r"$sum", r"$stock"))
+    let rows = books.aggregate([bson.doc().with(r"$group", group)])?.all<bson.Document>()?
+    if rows.is_empty() { 0 } else { rows[0].get<i64>("total")? }
+}
+```
+
+## Indexes
+
+```rust
+fn prepare(books: mongo.Collection) needs { mongo.Io } fails { mongo.Error } {
+    let _ = books.create_index(bson.doc().with("title", 1i32))?
+    let _ = books.create_index(bson.doc().with("code", 1i32), mongo.IndexOptions { unique: true, partial_filter: bson.doc().with("code", bson.doc().with(r"$exists", true)) })?
+}
+```
+
+Creating an index that already exists does nothing.
+
+## Options without a field
+
+Pass additional options such as `collation` and `hint` in `more`.
+
+```rust
+fn find_title(books: mongo.Collection, title: str) -> Option<Book> needs { mongo.Io } fails { mongo.Error } {
+    let any_case = bson.doc().with("collation", bson.doc().with("locale", "en").with("strength", 2i32))
+    books.find_one<Book>(bson.doc().with("title", title), mongo.FindOptions { more: any_case })?
+}
+```
+
+| Operation | Additional keys |
 |---|---|
 | `find`, `find_one` | `collation`, `hint`, `comment`, `let`, `min`, `max`, `allowDiskUse`, `returnKey`, `showRecordId`, `noCursorTimeout`, `allowPartialResults` |
 | `aggregate` | `collation`, `hint`, `comment`, `let`, `allowDiskUse`, `bypassDocumentValidation` |
-| Update and replace | `collation`, `hint`, `sort` |
+| Update and replacement | `collation`, `hint`, `sort` |
 | `find_one_and_*` | `collation`, `hint`, `comment`, `let`, `arrayFilters`, `bypassDocumentValidation` |
-| `create_index` | `collation`, `weights`, `sparse`, `hidden`, `wildcardProjection` and other index settings |
+| `create_index` | `collation`, `weights`, `sparse`, `hidden`, `wildcardProjection`, `default_language`, `language_override`, `textIndexVersion`, `2dsphereIndexVersion`, `bits`, `min`, `max`, `storageEngine`, `v`, `background` |
+| `create_collection` options | `capped`, `size`, `max`, `validator`, `validationLevel`, `validationAction`, `collation`, `timeseries`, `expireAfterSeconds`, `clusteredIndex`, `changeStreamPreAndPostImages`, `indexOptionDefaults`, `storageEngine`, `viewOn`, `pipeline`, `comment` |
+| `watch` | `startAfter`, `startAtOperationTime`, `fullDocumentBeforeChange`, `showExpandedEvents`, `fullDocument` |
 
-Any other key is an error, so `more` can't replace a filter.
+Duplicate or unsupported keys return `Error.Argument` before the driver sends the command. Server version and operation restrictions still apply. Choose only one starting position for a change stream.
 
-For commands without a method, use `Database.run_command`. It returns the raw reply, so check it for a `writeConcernError` yourself.
+Use `Database.run_command` only for trusted commands. It returns the raw reply, so check for operation-specific errors such as `writeConcernError`.
+
+## Write results
+
+- Keep the default acknowledged write concern for results and transactions. Counts, returned documents, management operations and pipelines ending in `$out` or `$merge` require acknowledgement. A failed write concern returns `Error.Write` even if the server already applied the write.
+- With `w=0`, `insert_one` and `insert_many` return local IDs only. For other unacknowledged writes use `bulk_write_unacknowledged` with `w=0` outside a session. The server sends no reply, so errors such as duplicate keys are invisible.
+- When a write needs several messages and stops after some went through, `Error.Write` has their counts in `result` and the reason in `interrupted`.
+- Large writes validate the input before dispatch. The driver can encode documents again to bound its buffers. Keep custom encoders deterministic.
 
 ---
 
@@ -125,7 +292,7 @@ Source: https://infinitytmbots.github.io/mongo.blood/transactions.html
 
 # Transactions
 
-A transaction makes several changes happen together or not at all. It needs a replica set. Transactions on sharded clusters aren't supported yet.
+This example decrements the stock count and records the sale in one transaction. The driver requires a replica set and does not support transactions on sharded clusters.
 
 ```rust
 fn sell(s: mongo.Session, isbn: str) needs { mongo.Io } fails { mongo.Error } {
@@ -142,6 +309,29 @@ fn checkout(client: mongo.Client, isbn: str) needs { mongo.Io } fails { mongo.Er
 }
 ```
 
+> Use the session's own collections, from `s.collection(..)`. Operations on other collections aren't part of the transaction.
+
+## When it runs again
+
+`with_transaction` commits when the block returns `.Ok`. The example uses `try sell(s, isbn)` so the driver can retry the block after a transient transaction error or a broken connection during the body. A failure raised directly with `?` aborts the attempt and propagates to the caller.
+
+All attempts share the client's `timeout_ms`, or two minutes by default. If the commit result is uncertain, the driver retries only the commit. Keep emails and other external side effects outside the transaction block because the block can run more than once.
+
+## Manual transactions
+
+Use `begin`, `commit` and `abort` for explicit control. A nested `begin` fails and leaves the outer transaction open. If a commit fails with the label `UnknownTransactionCommitResult`, retry `commit` on the same session before starting other work. Replaying the entire sale could decrement stock twice.
+
+```rust
+fn commit_surely(session: mongo.Session) needs { mongo.Io } fails { mongo.Error } {
+    let tries: u64 = 0
+    loop {
+        match (try session.commit()) {
+            .Ok(_) => break,
+            .Err(e) if tries < 5 && e.has_label("UnknownTransactionCommitResult") => tries += 1,
+            .Err(e) => fail e,
+        }
+    }
+}
 ```
 
 ---
@@ -162,7 +352,7 @@ fn next_sale(client: mongo.Client, after: Option<bson.Document>) -> Option<bson.
 }
 ```
 
-`.None` means nothing happened in that time. After a broken connection or a new primary, the stream carries on by itself.
+`.None` means no event arrived during the wait. For a resumable error, `next` attempts to reopen the cursor once in that call. If that fails, the caller receives the error.
 
 ## Choose what to see
 
@@ -185,7 +375,7 @@ fn count_new(books: mongo.Collection, wait_ms: u64) -> u64 needs { mongo.Io } fa
 
 Save `stream.resume_token()` once you have dealt with an event, and pass it as `resume_after` next time. If your program stops before it saves, it sees that event again, so handling one twice should do no harm.
 
-An event that doesn't fit your type stays in the queue. Read it with `next<bson.Document>` to see what it is.
+A typed decode failure leaves the event queued and the checkpoint unchanged. Read it with `next<bson.Document>` to inspect it. An empty batch can advance the checkpoint without delivering an event.
 
 When the collection is dropped or renamed, the stream ends and `next` fails with `Error.Closed`.
 
@@ -195,7 +385,7 @@ Source: https://infinitytmbots.github.io/mongo.blood/errors.html
 
 # Errors
 
-Everything fails with `mongo.Error`. Printing one gives a sentence for people.
+Match `mongo.Error` or call a helper such as `is_duplicate_key()`. This example uses the [Book struct](https://infinitytmbots.github.io/mongo.blood/read-and-write.html) and handles a duplicate ISBN separately.
 
 ```rust
 fn add_book(books: mongo.Collection, book: Book) -> str needs { mongo.Io } {
@@ -223,7 +413,7 @@ fn add_book(books: mongo.Collection, book: Book) -> str needs { mongo.Io } {
 
 ## Did it happen?
 
-A failed write may have happened all the same: the server did the work, and the connection broke before it could say so. Ask before you repeat something that must not happen twice.
+If MongoDB applies a write and the connection drops before the reply arrives, repeating that write can change the data twice. Check `is_outcome_unknown()` and reconcile the result before retrying.
 
 ```rust
 fn charge(payments: mongo.Collection, order: str) -> str needs { mongo.Io } {
@@ -239,11 +429,11 @@ fn charge(payments: mongo.Collection, order: str) -> str needs { mongo.Io } {
 
 `is_outcome_unknown` is false only when the write certainly didn't happen, or when the error says exactly what did. Inside a transaction, only the commit counts.
 
-A write that needs several messages can stop halfway. Then the error is `Write`: `result` counts what went through, and `interrupted` says what ended it.
+If a batch stops partway through, inspect `Error.Write`. Its `result` counts completed writes and `interrupted` records the cause.
 
 ## Retries
 
-A read, or a write to one document, is tried once more after a broken connection. The server makes sure such a write happens only once. Writes to many documents aren't repeated, because that wouldn't be safe. Turn this off with `retryReads=false` and `retryWrites=false`.
+The driver can retry an eligible read or acknowledged write once. Retrying a sent write requires server support. Multi-document updates and deletes are ineligible. Set `retryReads=false` or `retryWrites=false` to disable the corresponding retries. [Transactions](https://infinitytmbots.github.io/mongo.blood/transactions.html) have separate retry rules.
 
 > Errors from the server can contain data, such as the value of a duplicate key. Don't show them to your users.
 
@@ -253,10 +443,10 @@ Source: https://infinitytmbots.github.io/mongo.blood/testing.html
 
 # Test your app without a server
 
-`mongo.Fake` stands in for a MongoDB server. You tell it what to answer, run your code, and look at what it was asked.
+Use `mongo.Fake` to test how your code responds to a server error. Here the second insert gets a scripted duplicate key error. The example uses [`Book`](https://infinitytmbots.github.io/mongo.blood/read-and-write.html) and [`add_book`](https://infinitytmbots.github.io/mongo.blood/errors.html).
 
 ```rust
-test "a new book is stored once" {
+test "a duplicate key reply is reported as already there" {
     provide { std.sys.Host } {
         let fake = mongo.Fake.new()?
         defer fake.close()
@@ -269,8 +459,47 @@ test "a new book is stored once" {
 }
 ```
 
-Your code gets a real `Client`. Cursors, retries, transactions and change streams run the same code as in production, and no network is used.
+The fake provides a `Client` that runs the driver’s cursor, retry, transaction and change stream code without a network connection.
 
+> The fake records commands but never stores documents or evaluates filters. Test filter behavior and index constraints against [a real server](https://github.com/infinitytmbots/mongo.blood#testing).
+>
+> It always acts as a replica set. Transactions and change streams that work here still fail on a standalone server.
+
+## Answers
+
+`fake.reply(command, reply)` answers the next command with that name. Several replies for one command are used in order.
+
+| Method | Command | Reply |
+|---|---|---|
+| `find`, `find_one` | `find` | `.Documents([..])` |
+| `aggregate`, `watch` | `aggregate` | `.Documents([..])` |
+| `count_documents` | `aggregate` | `.Documents([bson.doc().with("n", 5i32)])` |
+| `estimated_document_count` | `count` | `.Document(bson.doc().with("n", 5i32))` |
+| `distinct` | `distinct` | `.Document(bson.doc().with("values", bson.array(["a", "b"])))` |
+| `insert_one`, `insert_many` | `insert` | none needed |
+| `update_one`, `update_many`, `replace_one` | `update` | `.Document(bson.doc().with("n", 1i32).with("nModified", 1i32))` |
+| `delete_one`, `delete_many` | `delete` | `.Document(bson.doc().with("n", 1i32))` |
+| `find_one_and_*` | `findAndModify` | `.Document(bson.doc().with("value", found))` |
+| later events of a change stream | `getMore` | `.Documents([..])` |
+
+By default inserts succeed, transactions commit and change streams wait without events. For ordinary cursors, script each `getMore` reply. A missing reply fails with an error that names the command.
+
+## Failures
+
+Script two lost replies to exercise the [`charge` example](https://infinitytmbots.github.io/mongo.blood/errors.html). The first triggers the driver's retry. The second leaves the outcome uncertain.
+
+```rust
+test "two lost replies leave the payment outcome unclear" {
+    provide { std.sys.Host } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let payments = fake.client().collection("shop", "payments")
+        // The client tries once more by itself, so it takes two lost connections.
+        fake.reply("insert", .Disconnect)
+        fake.reply("insert", .Disconnect)
+        assert charge(payments, "order-1").starts_with("unclear")
+    }
+}
 ```
 
 - `.Disconnect` breaks the connection after the command arrived.
@@ -286,35 +515,39 @@ Source: https://infinitytmbots.github.io/mongo.blood/security-and-limits.html
 
 # Security and limits
 
+Tests cover MongoDB 7.0 on standalone servers and replica sets. The wire version check rejects servers older than 4.2. Other versions, Atlas and sharded deployments remain unverified.
+
 ## Security
 
-- **Use TLS.** With `tls=true`, the certificate and host name are always checked, and nothing falls back to plain text. A mistake such as `tls=yes` is an error.
-- **Require the stronger login** with `authMechanism=SCRAM-SHA-256`. Without it, a server may choose SHA-1.
-- **Build filters from typed values**, so text from a user stays text. Never pass a user's JSON into a filter, update, pipeline or `run_command`. It can contain operators.
-- **Keep server errors private.** They can contain data from your documents. `Config` and login errors don't contain passwords.
-- **Think before you compress.** With TLS, compressing secrets next to text an attacker chooses can leak them through the message size. Compression is off by default, and logins are never compressed.
+### Connections and logins
 
-Report vulnerabilities [privately](https://github.com/infinitytmbots/mongo.blood/security/advisories/new).
+`mongodb://` uses plain text by default. Set `tls=true` to enable TLS. `mongodb+srv://` enables it by default. The driver checks the certificate and host name and never falls back to plain text. Invalid values for `tls`, `ssl` or `tlsCAFile` fail the connection.
 
-## What Blood can't do yet
+Blood 0.0.21 supports TLS 1.3 only. The runtime's TLS and cryptography are unaudited. Use a test deployment.
 
-- **TLS 1.2.** Blood speaks TLS 1.3 only.
-- **Logins with certificates (X.509).** Blood's TLS can't send a client certificate.
-- **Client-side field level encryption.** Other drivers use a C library from MongoDB for it.
-- **Kerberos logins.** They depend on system libraries written in C.
+Set `authMechanism=SCRAM-SHA-256` to require that mechanism. Otherwise negotiation can select SCRAM-SHA-1. Empty, repeated or invalid mechanism settings fail. SCRAM-SHA-256 passwords must be printable ASCII because the driver lacks Unicode SASLprep.
 
-## What isn't built yet
+Compression defaults to off. The driver never compresses logins. Compressing secrets alongside user-controlled data can reveal information through message sizes even with TLS.
 
+### Filters and errors
+
+Extract typed values from incoming requests and build filters yourself. A user-supplied document can introduce operators into a filter, update or pipeline, or override options. Only pass trusted commands to `run_command`.
+
+`Config` hides credentials and login refusals omit the server's message. Other errors can contain document data such as a duplicate key value. Keep raw errors out of user responses and public logs.
+
+[Report a vulnerability privately](https://github.com/infinitytmbots/mongo.blood/security/advisories/new).
+
+## Unsupported features
+
+- TLS 1.2, X.509 client certificates, client-side field level encryption and Kerberos, LDAP, AWS or OIDC authentication
 - Transactions on sharded clusters, GridFS, load balancers, proxies, Unix sockets and `maxStalenessSeconds`
-- Logins with LDAP, AWS or OIDC
-- Events for monitoring and logging. MongoDB logs slow commands itself, with your `appName`.
+- Driver monitoring and logging events. Set `appName` to identify the client in MongoDB's slow command logs.
 
-## Good to know
+## Server discovery and timeouts
 
-- Tested with MongoDB 7.0 on standalone servers and replica sets. Servers older than 4.2 are refused. MongoDB Atlas, sharded clusters and other versions haven't been tested.
-- Servers are checked while you use the client, not in the background, so the first operation after a failure can take longer.
-- `mongodb+srv://` doesn't work on Windows.
-- Passwords for SCRAM-SHA-256 must be printable ASCII.
+The driver checks servers during operations. The first operation after a failure can take longer while it discovers the new primary. `mongodb+srv://` reads name servers from `/etc/resolv.conf` and does not work on Windows.
+
+An [operation deadline](https://infinitytmbots.github.io/mongo.blood/connect.html#options) covers server selection, pool checkout, network I/O, retries and all batches of a single write. A cursor uses a separate deadline for each batch. Synchronous system DNS, local computation and application callbacks can run past the deadline.
 
 ---
 
