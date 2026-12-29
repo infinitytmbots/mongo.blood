@@ -1,5 +1,7 @@
 # mongo
 
+[![BloodPkg](https://bloodpkg.org/badge/infinitytmbots/mongo.blood.svg)](https://bloodpkg.org/pkg/infinitytmbots/mongo.blood/)
+
 MongoDB driver for [Blood](https://blood-lang.org/). A single `mongo.Client` shares a connection pool across tasks. Each query can return a [BSON document](https://github.com/infinitytmbots/bson.blood) or decode directly into a Blood struct.
 
 [Documentation](https://mongo.bloodpkgs.org/) · [API reference](docs/reference/index.md) · [Integration tests](#testing) · [Benchmarks](#benchmarks) · [Changelog](CHANGELOG.md)
