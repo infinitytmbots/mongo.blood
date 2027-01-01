@@ -16,7 +16,7 @@ Every operation on documents now takes [the server's options](docs/read-and-writ
 
 Also:
 
-- Updated `bson` to `v0.1.5`, which reads a `Double` from 2^63 up to 2^64 as a `u64`. If your `package.blood` lists `bson` directly, use the same tag.
+- Updated `bson` to `v0.1.6`, which is for Blood 0.0.30 and reads a `Double` from 2^63 up to 2^64 as a `u64`. If your `package.blood` lists `bson` directly, use the same tag.
 
 Testing and documentation:
 

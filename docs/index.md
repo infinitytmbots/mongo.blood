@@ -35,7 +35,7 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.5" } }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.6" } }
         Dep {
             name: "mongo"
             source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.3.1" }

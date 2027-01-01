@@ -3,10 +3,10 @@ Lock {
     LockedDep {
       name: "bson"
       url: "https://github.com/infinitytmbots/bson.blood"
-      version: "0.1.5"
-      ref: "refs/tags/v0.1.5"
-      commit: "e740691c5b2b886bb1e04bd2e81afbfb0959e929"
-      hash: "blake3:368dfd19134445c5fa12619c1b426f32b9280da6c6ab476464b65a2d63eab351"
+      version: "0.1.6"
+      ref: "refs/tags/v0.1.6"
+      commit: "f9582b5577c3b62c434e59a0a07b00a694cf7bb5"
+      hash: "blake3:2cc3979b4e6306599e6ac14262cfa4840d1425ef56359fc4329609efd893bfc6"
     }
     LockedDep {
       name: "pool"
