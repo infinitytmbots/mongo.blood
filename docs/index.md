@@ -10,7 +10,7 @@ permalink: /
 This example connects to a local MongoDB server, inserts a document and reads it back with [bson](https://bson.bloodpkgs.org/).
 
 {: .warning }
-> **Not for production yet.** The driver uses Blood 0.0.28 for TLS and cryptography. Neither has been audited.
+> **Not for production yet.** The driver uses Blood 0.0.30 for TLS and cryptography. Neither has been audited.
 
 Tests cover MongoDB 7.0, 8.0, 8.3 and 9.0, on standalone servers and replica sets. Atlas and sharded clusters remain [unverified](security-and-limits.html).
 
