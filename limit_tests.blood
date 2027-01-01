@@ -85,11 +85,22 @@ test "only lines with a name server's address count in resolv.conf" {
 
 namespace mongo
 
+priv const EVERY_TARGET: [ExtraFor; 14] = [
+    .Find, .Aggregate, .Count, .EstimatedCount, .Insert, .Update, .UpdateStatement, .Delete, .DeleteStatement, .Bulk, .Modify, .Index, .Create, .Watch,
+]
+
 priv fn extras_of(target: ExtraFor) -> Vec<str> {
     match target {
         .Find => ["collation", "hint", "comment", "let", "min", "max", "allowDiskUse", "returnKey", "showRecordId", "noCursorTimeout", "allowPartialResults"],
         .Aggregate => ["collation", "hint", "comment", "let", "allowDiskUse", "bypassDocumentValidation"],
-        .Update => ["collation", "hint", "sort"],
+        .Count => ["collation", "hint", "comment"],
+        .EstimatedCount => ["comment"],
+        .Insert => ["comment", "bypassDocumentValidation"],
+        .Update => ["collation", "hint", "sort", "comment", "let", "bypassDocumentValidation"],
+        .UpdateStatement => ["collation", "hint", "sort"],
+        .Delete => ["collation", "hint", "comment", "let"],
+        .DeleteStatement => ["collation", "hint"],
+        .Bulk => ["comment", "let", "bypassDocumentValidation"],
         .Modify => ["collation", "hint", "comment", "let", "arrayFilters", "bypassDocumentValidation"],
         .Index => [
             "collation", "weights", "sparse", "hidden", "wildcardProjection", "default_language", "language_override", "textIndexVersion", "2dsphereIndexVersion",
@@ -99,12 +110,12 @@ priv fn extras_of(target: ExtraFor) -> Vec<str> {
             "capped", "size", "max", "validator", "validationLevel", "validationAction", "collation", "timeseries", "expireAfterSeconds", "clusteredIndex",
             "changeStreamPreAndPostImages", "indexOptionDefaults", "storageEngine", "viewOn", "pipeline", "comment",
         ],
-        .Watch => ["startAfter", "startAtOperationTime", "fullDocumentBeforeChange", "showExpandedEvents", "fullDocument"],
+        .Watch => ["startAfter", "startAtOperationTime", "fullDocumentBeforeChange", "showExpandedEvents", "fullDocument", "comment", "collation"],
     }
 }
 
 test "each command takes its own extra options, and those of others only if it has them too" {
-    let all: [ExtraFor; 7] = [.Find, .Aggregate, .Update, .Modify, .Index, .Create, .Watch]
+    let all = EVERY_TARGET
     for target in all {
         let own = extras_of(target)
         for other in all {
@@ -114,6 +125,30 @@ test "each command takes its own extra options, and those of others only if it h
                 assert taken == own.contains(key) && body.contains(key) == taken
             }
         }
+    }
+}
+
+test "only servers that know it get a comment with a request for more" {
+    let more = bson.doc().with("getMore", 1i64).with("comment", "x")
+    for (max_wire, kept) in [(8i32, false), (9, true), (21, true)] {
+        let body = more.clone()
+        leave_out_unknown(mut body, max_wire)
+        assert body.contains("comment") == kept
+    }
+    let find = bson.doc().with("find", "pets").with("comment", "x")
+    leave_out_unknown(mut find, 8)
+    assert find.contains("comment")
+}
+
+test "large options leave less space for documents in a message" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = Fake.new()?
+        defer fake.close()
+        let (plain, large) = (server_limits(fake.client(), bson.doc())?, bson.doc().with("comment", "x".repeat(1_000_000)))
+        let less = server_limits(fake.client(), large)?
+        assert plain.message - less.message == large.to_bytes()?.len() && less.document == plain.document
+        let huge = bson.doc().with("comment", "x".repeat(plain.message - 2 * STATEMENT_ROOM))
+        assert (try server_limits(fake.client(), huge)) is .Err(.Bson(.TooLarge { .. }))
     }
 }
 

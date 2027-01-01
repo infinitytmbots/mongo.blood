@@ -14,7 +14,7 @@ CI tests MongoDB 7.0, 8.0, 8.3 and 9.0: replica sets with injected failures, com
 
 `mongodb://` uses plain text by default. Set `tls=true` to enable TLS. `mongodb+srv://` enables it by default. The driver checks the certificate and host name and never falls back to plain text. Invalid values for `tls`, `ssl` or `tlsCAFile` fail the connection.
 
-Blood 0.0.28 supports TLS 1.3 only. The runtime's TLS and cryptography are unaudited. Use a test deployment.
+Blood 0.0.30 supports TLS 1.3 only. The runtime's TLS and cryptography are unaudited. Use a test deployment.
 
 Set `authMechanism=SCRAM-SHA-256` to require that mechanism. Otherwise negotiation can select SCRAM-SHA-1. Empty, repeated or invalid mechanism settings fail. SCRAM-SHA-256 passwords must be printable ASCII because the driver lacks Unicode SASLprep.
 

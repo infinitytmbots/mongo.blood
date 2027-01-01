@@ -4,7 +4,7 @@ The same five operations run against a local MongoDB server using mongo.blood an
 
 ## Repeat the comparison
 
-Use an idle machine on AC power with a native `mongod` on your path. You also need Blood 0.0.28, Cargo, Go, nvm with Node 24, pnpm and uv. The build selects Python 3.14 with uv. The runner uses Bash on macOS or Linux. From this directory, run
+Use an idle machine on AC power with a native `mongod` on your path. You also need Blood 0.0.30, Cargo, Go, nvm with Node 24, pnpm and uv. The build selects Python 3.14 with uv. The runner uses Bash on macOS or Linux. From this directory, run
 
 ```sh
 ./run.sh --build --smoke

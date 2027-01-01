@@ -29,10 +29,12 @@ pub struct AggregateOptions {
     pub more: bson.Document = bson.Document.new(),
 }
 
-@derive(Copy)
 pub struct BulkOptions {
     /// Stop at the first error. `false` tries every write, in any order.
     pub ordered: bool = true,
+    /// Additional options for all writes: `comment`, `let` and `bypassDocumentValidation`. Each
+    /// reaches the kinds of writes that it can apply to.
+    pub more: bson.Document = bson.Document.new(),
 }
 
 @derive(Eq, Show)
@@ -107,6 +109,14 @@ pub struct Config {
     pub warnings: Vec<str> = [],
 }
 
+pub struct CountOptions {
+    pub skip: u64 = 0,
+    /// Stop counting here. 0 counts all.
+    pub limit: u64 = 0,
+    /// Additional options: `collation`, `hint` and `comment`.
+    pub more: bson.Document = bson.Document.new(),
+}
+
 @derive(Eq)
 pub struct Credentials {
     pub username: str,
@@ -115,6 +125,16 @@ pub struct Credentials {
     pub source: str = "admin",
     /// `.None` asks the server, and prefers SHA-256.
     pub mechanism: Option<Mechanism> = .None,
+}
+
+pub struct DeleteOptions {
+    /// Additional options: `collation`, `hint`, `comment` and `let`.
+    pub more: bson.Document = bson.Document.new(),
+}
+
+pub struct DistinctOptions {
+    /// Additional options: `collation`, `comment` and, from MongoDB 7.1, `hint`.
+    pub more: bson.Document = bson.Document.new(),
 }
 
 @derive(Eq)
@@ -150,6 +170,11 @@ pub enum Error {
     WriteDecode(bson.Error),
     /// The client, cursor or session was already closed, or is used in the wrong order.
     Closed(str),
+}
+
+pub struct EstimatedCountOptions {
+    /// Additional options: `comment`.
+    pub more: bson.Document = bson.Document.new(),
 }
 
 pub enum FakeReply {
@@ -199,6 +224,13 @@ pub struct IndexOptions {
     pub more: bson.Document = bson.Document.new(),
 }
 
+pub struct InsertOptions {
+    /// Stop at the first document that fails. `false` tries all of them, in any order.
+    pub ordered: bool = true,
+    /// Additional options: `comment` and `bypassDocumentValidation`.
+    pub more: bson.Document = bson.Document.new(),
+}
+
 @derive(Copy, Eq, Show)
 pub enum Mechanism {
     ScramSha256,
@@ -245,7 +277,7 @@ pub struct UpdateOptions {
     pub upsert: bool = false,
     /// Conditions for the `$[name]` placeholders of the update.
     pub array_filters: Vec<bson.Document> = [],
-    /// Additional options for `update`, such as `hint` or `collation`.
+    /// Additional options for `update`, such as `hint`, `collation` or `comment`.
     pub more: bson.Document = bson.Document.new(),
 }
 
@@ -269,17 +301,25 @@ pub struct WatchOptions {
     pub resume_after: Option<bson.Document> = .None,
     /// Send the whole document with each update, as it is by then, and not just what changed.
     pub full_document: bool = false,
-    /// Additional change stream settings such as `startAtOperationTime`.
+    /// Events per round trip.
+    pub batch_size: u32 = 0,
+    /// Additional settings, such as `startAtOperationTime`, `comment` or `collation`.
     pub more: bson.Document = bson.Document.new(),
 }
 
 pub enum Write {
     Insert(bson.Document),
-    UpdateOne { filter: bson.Document, update: bson.Document, upsert: bool },
-    UpdateMany { filter: bson.Document, update: bson.Document, upsert: bool },
-    ReplaceOne { filter: bson.Document, replacement: bson.Document, upsert: bool },
-    DeleteOne { filter: bson.Document },
-    DeleteMany { filter: bson.Document },
+    UpdateOne {
+        filter: bson.Document, update: bson.Document = bson.Document.new(), upsert: bool = false,
+        pipeline: Vec<bson.Document> = [], array_filters: Vec<bson.Document> = [], more: bson.Document = bson.Document.new(),
+    },
+    UpdateMany {
+        filter: bson.Document, update: bson.Document = bson.Document.new(), upsert: bool = false,
+        pipeline: Vec<bson.Document> = [], array_filters: Vec<bson.Document> = [], more: bson.Document = bson.Document.new(),
+    },
+    ReplaceOne { filter: bson.Document, replacement: bson.Document, upsert: bool = false, more: bson.Document = bson.Document.new() },
+    DeleteOne { filter: bson.Document, more: bson.Document = bson.Document.new() },
+    DeleteMany { filter: bson.Document, more: bson.Document = bson.Document.new() },
 }
 
 @derive(Eq, Show)

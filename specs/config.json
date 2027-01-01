@@ -16,7 +16,7 @@
       ],
       "path": "crud",
       "status": "supported",
-      "min_passed": 195
+      "min_passed": 276
     },
     {
       "id": "retryable-reads",
@@ -82,7 +82,7 @@
       ],
       "path": "change-streams",
       "status": "supported",
-      "min_passed": 55
+      "min_passed": 59
     },
     {
       "id": "read-write-concern",
@@ -279,7 +279,7 @@
       "title": "Max staleness",
       "runners": [],
       "path": "max-staleness",
-      "status": "wont-implement",
+      "status": "not-implemented",
       "min_passed": 0,
       "reason": "maxStalenessSeconds is unsupported"
     },
@@ -325,7 +325,7 @@
       "title": "GridFS",
       "runners": [],
       "path": "gridfs",
-      "status": "wont-implement",
+      "status": "not-implemented",
       "min_passed": 0,
       "reason": "GridFS is unsupported"
     },
@@ -345,7 +345,7 @@
       "title": "Command logging and monitoring",
       "runners": [],
       "path": "command-logging-and-monitoring",
-      "status": "wont-implement",
+      "status": "not-implemented",
       "min_passed": 0,
       "reason": "driver monitoring and logging events are unsupported"
     },
@@ -365,7 +365,7 @@
       "title": "Client backpressure",
       "runners": [],
       "path": "client-backpressure",
-      "status": "wont-implement",
+      "status": "not-implemented",
       "min_passed": 0,
       "reason": "the overload labels of MongoDB 9 are unsupported"
     },
@@ -395,11 +395,6 @@
       "case": "for 5.0+ server",
       "failure": "readPreference is missing",
       "reason": "aggregations that write always use the primary"
-    },
-    {
-      "case": "sets comment on getMore",
-      "failure": "getMore: .comment is missing",
-      "reason": "comments are sent with the first command only"
     },
     {
       "file": "-serverErrors.json",

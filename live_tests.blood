@@ -491,6 +491,28 @@ test "live: every operation takes the server's other options" {
         assert changed is .Some(_)
         people.create_index(bson.doc().with("name", 1i32), mongo.IndexOptions { more: any_case.clone() })?
         assert people.list_indexes()?[1].contains("collation")
+
+        let noted = any_case.clone().with("comment", "every option")
+        assert people.count_documents(ada)? == 0 && people.count_documents(ada, mongo.CountOptions { more: noted.clone() })? == 2
+        assert people.count_documents(ada, mongo.CountOptions { skip: 1, limit: 5, more: noted.clone() })? == 1
+        assert people.count_documents(ada, mongo.CountOptions { limit: 1, more: noted.clone() })? == 1
+        assert people.estimated_document_count(mongo.EstimatedCountOptions { more: bson.doc().with("comment", "fast") })? == 2
+        assert people.distinct<str>("name", bson.doc())?.len() == 2 && people.distinct<str>("name", bson.doc(), mongo.DistinctOptions { more: noted.clone() })?.len() == 1
+        // The validator refuses this document, unless it is told not to look.
+        let unchecked = mongo.InsertOptions { ordered: false, more: bson.doc().with("bypassDocumentValidation", true).with("comment", "import") }
+        people.insert_many([bson.doc().with("n", "text").with("name", "Bo"), bson.doc().with("n", 5i32).with("name", "Bo")], unchecked)?
+        // Every command of a bulk write gets only the options that the server knows for it.
+        let variables = bson.doc().with("wanted", "Bo")
+        let is_wanted = bson.doc().with(r"$expr", bson.doc().with(r"$eq", bson.array([r"$name", r"$$wanted"])))
+        let done = people.bulk_write([
+            .Insert(bson.doc().with("n", "text").with("name", "Cy")),
+            .UpdateMany { filter: is_wanted.clone(), pipeline: [bson.doc().with(r"$set", bson.doc().with("old", r"$n"))] },
+            .ReplaceOne { filter: ada.clone(), replacement: bson.doc().with("n", 9i32).with("name", "ada"), more: any_case.clone() },
+            .DeleteOne { filter: is_wanted.clone() },
+        ], mongo.BulkOptions { more: bson.doc().with("let", variables.clone()).with("bypassDocumentValidation", true).with("comment", "bulk") })?
+        assert done.inserted == 1 && done.matched == 3 && done.deleted == 1
+        assert people.delete_many(is_wanted, mongo.DeleteOptions { more: bson.doc().with("let", variables) })? == 1
+        assert people.delete_one(ada)? == 0 && people.delete_many(ada, mongo.DeleteOptions { more: noted })? == 2
         people.drop()?
     }
 }

@@ -6,7 +6,7 @@ test run wrote under ``MONGO_SPEC_LEDGER``. Writes nothing, so redirect it or pa
 where you want it.
 
     MONGO_SPEC_LEDGER=specs/results bash .github/scripts/integration.sh shared
-    MONGO_SPEC_LEDGER=specs/results blood test -k official
+    MONGO_TEST_DNS=1 MONGO_SPEC_LEDGER=specs/results blood test -k official
     python3 .github/scripts/spec_table.py
 """
 

@@ -22,10 +22,10 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.4" } }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.5" } }
         Dep {
             name: "mongo"
-            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.3.0" }
+            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.3.1" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
@@ -236,17 +236,17 @@ mongo.Collection
   .timeout_ms() -> u64
   .find(filter: bson.Document, options: FindOptions = {}) -> Cursor !
   .find_one<T: bson.Decode>(filter: bson.Document, options: FindOptions = {}) -> Option<T> !
-  .count_documents(filter: bson.Document) -> u64 !
-  .estimated_document_count() -> u64 !
-  .distinct<T: bson.Decode>(field: str, filter: bson.Document) -> Vec<T> !
+  .count_documents(filter: bson.Document, options: CountOptions = {}) -> u64 !
+  .estimated_document_count(options: EstimatedCountOptions = {}) -> u64 !
+  .distinct<T: bson.Decode>(field: str, filter: bson.Document, options: DistinctOptions = {}) -> Vec<T> !
   .aggregate(pipeline: Vec<bson.Document>, options: AggregateOptions = {}) -> Cursor !
-  .insert_one<T: bson.Encode>(document: T) -> bson.Value !
-  .insert_many<T: bson.Encode>(documents: [T]) -> Vec<bson.Value> !
+  .insert_one<T: bson.Encode>(document: T, options: InsertOptions = {}) -> bson.Value !
+  .insert_many<T: bson.Encode>(documents: [T], options: InsertOptions = {}) -> Vec<bson.Value> !
   .update_one<U: bson.Encode>(filter: bson.Document, update: U, options: UpdateOptions = {}) -> UpdateResult !
   .update_many<U: bson.Encode>(filter: bson.Document, update: U, options: UpdateOptions = {}) -> UpdateResult !
   .replace_one<T: bson.Encode>(filter: bson.Document, replacement: T, options: UpdateOptions = {}) -> UpdateResult !
-  .delete_one(filter: bson.Document) -> u64 !
-  .delete_many(filter: bson.Document) -> u64 !
+  .delete_one(filter: bson.Document, options: DeleteOptions = {}) -> u64 !
+  .delete_many(filter: bson.Document, options: DeleteOptions = {}) -> u64 !
   .bulk_write(writes: Vec<Write>, options: BulkOptions = {}) -> BulkResult !
   .bulk_write_unacknowledged(writes: Vec<Write>, options: BulkOptions = {}) !
   .find_one_and_update<T: bson.Decode, U: bson.Encode>(filter: bson.Document, update: U, options: FindAndModifyOptions = {}) -> Option<T> !

@@ -3,7 +3,7 @@ Package {
     entry: "bench.main"
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
     deps: [
-        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.4" } }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.5" } }
         Dep {
             name: "mongo"
             source: .Path { path: "../mongo" }

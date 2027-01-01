@@ -43,6 +43,11 @@ fn find_title(books: mongo.Collection, title: str) -> Option<Book> needs { mongo
     books.find_one<Book>(bson.doc().with("title", title), mongo.FindOptions { more: any_case })?
 }
 
+fn retire(books: mongo.Collection) -> u64 needs { mongo.Io } fails { mongo.Error } {
+    let more = bson.doc().with("hint", "title_1").with("comment", "nightly clean-up")
+    books.delete_many(bson.doc().with("retired", true), mongo.DeleteOptions { more })?
+}
+
 fn commit_surely(session: mongo.Session) needs { mongo.Io } fails { mongo.Error } {
     let tries: u64 = 0
     loop {
@@ -119,6 +124,8 @@ priv fn docs_tour(url: str) -> str needs { mongo.Io, std.tasks.Tasks } fails { m
     if total_stock(books)? != 3 { return "wrong total" }
     if tidy(books)?.modified != 1 { return "not tidied" }
     if !(find_title(books, "NOTES")? is .Some(_)) { return "title not found" }
+    books.insert_one(bson.doc().with("_id", "4").with("title", "Dunes").with("retired", true))?
+    if retire(books)? != 1 { return "not retired" }
     let counts = count_all(client, ["nothing", "here"])
     if counts != [.Ok(0), .Ok(0)] { return "wrong counts" }
     if client.database("admin").run_command(bson.doc().with("hello", 1i32))?.contains("setName") {
