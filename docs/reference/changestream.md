@@ -69,7 +69,9 @@ pub struct WatchOptions {
     pub resume_after: Option<bson.Document> = .None,
     /// Send the whole document with each update, as it is by then, and not just what changed.
     pub full_document: bool = false,
-    /// Additional change stream settings such as `startAtOperationTime`.
+    /// Events per round trip.
+    pub batch_size: u32 = 0,
+    /// Additional settings, such as `startAtOperationTime`, `comment` or `collation`.
     pub more: bson.Document = bson.Document.new(),
 }
 ```

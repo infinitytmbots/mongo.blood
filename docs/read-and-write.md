@@ -58,7 +58,7 @@ The borrowed document is valid until the next `advance`. To keep it, call `curso
 
 ## Insert
 
-`insert_one` returns the document's `_id` and adds one if it has none. `insert_many` batches a list of documents into one or more requests.
+`insert_one` returns the document's `_id` and adds one if it has none. `insert_many` batches a list of documents into one or more requests. It stops at the first document that fails. With `InsertOptions { ordered: false }`, it tries all of them.
 
 ## Update
 
@@ -95,6 +95,8 @@ fn tidy(books: mongo.Collection) -> mongo.BulkResult needs { mongo.Io } fails { 
 
 Writes run in order and stop at the first error. With `BulkOptions { ordered: false }`, all of them are tried.
 
+`upsert` can be left out if it is `false`. An update also takes `array_filters`, and a list of pipeline stages in `pipeline` instead of `update`. `hint`, `collation` and `sort` go in the `more` of a write, and `comment`, `let` and `bypassDocumentValidation` in the `more` of `BulkOptions`.
+
 ## Aggregate
 
 ```rust
@@ -127,15 +129,31 @@ fn find_title(books: mongo.Collection, title: str) -> Option<Book> needs { mongo
 }
 ```
 
+A `comment` shows up in the server's logs and profiler, which helps to find where a slow operation comes from.
+
+```rust
+fn retire(books: mongo.Collection) -> u64 needs { mongo.Io } fails { mongo.Error } {
+    let more = bson.doc().with("hint", "title_1").with("comment", "nightly clean-up")
+    books.delete_many(bson.doc().with("retired", true), mongo.DeleteOptions { more })?
+}
+```
+
 | Operation | Additional keys |
 |---|---|
 | `find`, `find_one` | `collation`, `hint`, `comment`, `let`, `min`, `max`, `allowDiskUse`, `returnKey`, `showRecordId`, `noCursorTimeout`, `allowPartialResults` |
 | `aggregate` | `collation`, `hint`, `comment`, `let`, `allowDiskUse`, `bypassDocumentValidation` |
-| Update and replacement | `collation`, `hint`, `sort` |
+| `count_documents`, `distinct` | `collation`, `hint`, `comment` |
+| `estimated_document_count` | `comment` |
+| `insert_one`, `insert_many` | `comment`, `bypassDocumentValidation` |
+| `update_one`, `update_many`, `replace_one` | `collation`, `hint`, `sort`, `comment`, `let`, `bypassDocumentValidation` |
+| `delete_one`, `delete_many` | `collation`, `hint`, `comment`, `let` |
+| `BulkOptions` of `bulk_write` | `comment`, `let`, `bypassDocumentValidation` |
+| One update or replacement of a `bulk_write` | `collation`, `hint`, `sort` |
+| One delete of a `bulk_write` | `collation`, `hint` |
 | `find_one_and_*` | `collation`, `hint`, `comment`, `let`, `arrayFilters`, `bypassDocumentValidation` |
 | `create_index` | `collation`, `weights`, `sparse`, `hidden`, `wildcardProjection`, `default_language`, `language_override`, `textIndexVersion`, `2dsphereIndexVersion`, `bits`, `min`, `max`, `storageEngine`, `v`, `background` |
 | `create_collection` options | `capped`, `size`, `max`, `validator`, `validationLevel`, `validationAction`, `collation`, `timeseries`, `expireAfterSeconds`, `clusteredIndex`, `changeStreamPreAndPostImages`, `indexOptionDefaults`, `storageEngine`, `viewOn`, `pipeline`, `comment` |
-| `watch` | `startAfter`, `startAtOperationTime`, `fullDocumentBeforeChange`, `showExpandedEvents`, `fullDocument` |
+| `watch` | `startAfter`, `startAtOperationTime`, `fullDocumentBeforeChange`, `showExpandedEvents`, `fullDocument`, `comment`, `collation` |
 
 Duplicate or unsupported keys return `Error.Argument` before the driver sends the command. Server version and operation restrictions still apply. Choose only one starting position for a change stream.
 

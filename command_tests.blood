@@ -110,7 +110,7 @@ test "index names follow MongoDB's own" {
 namespace mongo
 
 test "extra options cannot change command scope or session state" {
-    for target in [ExtraFor.Find, .Aggregate, .Update, .Modify, .Index, .Create, .Watch] {
+    for target in EVERY_TARGET {
         for key in ["filter", "q", "u", "multi", "find", "findAndModify", "query", "remove", "key", "create", "lsid", "writeConcern", "txnNumber", r"$db"] {
             let body = bson.doc()
             assert (try add_more(mut body, bson.doc().with(key, true), target)) is .Err(.Argument(_))

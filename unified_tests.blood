@@ -282,14 +282,21 @@ priv fn bulk_item(item: bson.Document) -> mongo.Write fails { Skip } {
     let a = Arguments { given: part(item, kind), used: [] }
     let write: mongo.Write = match kind {
         "insertOne" => .Insert(a.document("document")?),
-        "deleteOne" => .DeleteOne { filter: a.document("filter")? },
-        "deleteMany" => .DeleteMany { filter: a.document("filter")? },
-        "replaceOne" => .ReplaceOne { filter: a.document("filter")?, replacement: a.document("replacement")?, upsert: a.read<bool>("upsert")? ?? false },
+        "deleteOne" => .DeleteOne { filter: a.document("filter")?, more: a.more(FOR_BULK) },
+        "deleteMany" => .DeleteMany { filter: a.document("filter")?, more: a.more(FOR_BULK) },
+        "replaceOne" => .ReplaceOne {
+            filter: a.document("filter")?, replacement: a.document("replacement")?, upsert: a.read<bool>("upsert")? ?? false, more: a.more(FOR_BULK),
+        },
         "updateOne" | "updateMany" => {
             let filter = a.document("filter")?
             let upsert = a.read<bool>("upsert")? ?? false
-            let .Document(update) = a.change("update") else { fail Skip { why: "bulk write with a pipeline" } }
-            if kind == "updateOne" { .UpdateOne { filter, update, upsert } } else { .UpdateMany { filter, update, upsert } }
+            let array_filters = a.read<Vec<bson.Document>>("arrayFilters")? ?? []
+            let more = a.more(FOR_BULK)
+            let (update, pipeline): (bson.Document, Vec<bson.Document>) = match a.change("update") {
+                .Document(d) => (d, []),
+                v => (bson.doc(), try { v.to<Vec<bson.Document>>()? } catch { _ => fail Skip { why: "argument update of another type" } }),
+            }
+            if kind == "updateOne" { .UpdateOne { filter, update, upsert, pipeline, array_filters, more } } else { .UpdateMany { filter, update, upsert, pipeline, array_filters, more } }
         },
         _ => fail Skip { why: "bulk write ${kind}" },
     }
@@ -299,7 +306,13 @@ priv fn bulk_item(item: bson.Document) -> mongo.Write fails { Skip } {
 
 priv const FOR_FIND: [str; 5] = ["collation", "hint", "comment", "let", "allowDiskUse"]
 priv const FOR_AGGREGATE: [str; 6] = ["collation", "hint", "comment", "let", "allowDiskUse", "bypassDocumentValidation"]
-priv const FOR_UPDATE: [str; 3] = ["collation", "hint", "sort"]
+priv const FOR_COUNT: [str; 3] = ["collation", "hint", "comment"]
+priv const FOR_INSERT: [str; 2] = ["comment", "bypassDocumentValidation"]
+priv const FOR_UPDATE: [str; 6] = ["collation", "hint", "sort", "comment", "let", "bypassDocumentValidation"]
+priv const FOR_DELETE: [str; 4] = ["collation", "hint", "comment", "let"]
+/// For one write of a bulk, and for all of them.
+priv const FOR_BULK: [str; 3] = ["collation", "hint", "sort"]
+priv const FOR_ALL_BULK: [str; 3] = ["comment", "let", "bypassDocumentValidation"]
 priv const FOR_MODIFY: [str; 6] = ["collation", "hint", "comment", "let", "arrayFilters", "bypassDocumentValidation"]
 
 /// The operation's own error is in the result. `Skip` means that the test can't run.
@@ -325,38 +338,36 @@ priv fn on_collection(c: mongo.Collection, name: str, mut a: Arguments) -> Resul
         },
         "countDocuments" => {
             let filter = a.document("filter")?
+            let options = mongo.CountOptions { skip: a.read<u64>("skip")? ?? 0, limit: a.read<u64>("limit")? ?? 0, more: a.more(FOR_COUNT) }
             a.finish()?
-            try { .Ok(bson.value(c.count_documents(filter)?)) } catch { e => .Err(e) }
+            try { .Ok(bson.value(c.count_documents(filter, options)?)) } catch { e => .Err(e) }
         },
         "estimatedDocumentCount" => {
+            let options = mongo.EstimatedCountOptions { more: a.more(["comment"]) }
             a.finish()?
-            try { .Ok(bson.value(c.estimated_document_count()?)) } catch { e => .Err(e) }
+            try { .Ok(bson.value(c.estimated_document_count(options)?)) } catch { e => .Err(e) }
         },
         "distinct" => {
             let field = a.read<str>("fieldName")? ?? ""
             let filter = a.document("filter")?
+            let options = mongo.DistinctOptions { more: a.more(FOR_COUNT) }
             a.finish()?
-            try { .Ok(.Array(c.distinct<bson.Value>(field, filter)?)) } catch { e => .Err(e) }
+            try { .Ok(.Array(c.distinct<bson.Value>(field, filter, options)?)) } catch { e => .Err(e) }
         },
         "insertOne" => {
             let document = a.document("document")?
+            let options = mongo.InsertOptions { more: a.more(FOR_INSERT) }
             a.finish()?
-            try { .Ok(.Document(bson.doc().with_value("insertedId", c.insert_one(document)?))) } catch { e => .Err(e) }
+            try { .Ok(.Document(bson.doc().with_value("insertedId", c.insert_one(document, options)?))) } catch { e => .Err(e) }
         },
         "insertMany" => {
             let documents = a.read<Vec<bson.Document>>("documents")? ?? []
-            let ordered = a.read<bool>("ordered")? ?? true
+            let options = mongo.InsertOptions { ordered: a.read<bool>("ordered")? ?? true, more: a.more(FOR_INSERT) }
             a.finish()?
             try {
-                if ordered {
-                    let (ids, all) = (bson.doc(), c.insert_many(documents)?)
-                    for i in 0..all.len() { ids.push_value("${i}", all[i].clone()) }
-                    .Ok(.Document(bson.doc().with("insertedIds", ids)))
-                } else {
-                    let writes: Vec<mongo.Write> = [.Insert(d.clone()) for d in documents]
-                    c.bulk_write(writes, mongo.BulkOptions { ordered })?
-                    .Ok(.Document(bson.doc()))
-                }
+                let (ids, all) = (bson.doc(), c.insert_many(documents, options)?)
+                for i in 0..all.len() { ids.push_value("${i}", all[i].clone()) }
+                .Ok(.Document(bson.doc().with("insertedIds", ids)))
             } catch { e => .Err(e) }
         },
         "updateOne" | "updateMany" => {
@@ -375,15 +386,19 @@ priv fn on_collection(c: mongo.Collection, name: str, mut a: Arguments) -> Resul
         },
         "deleteOne" | "deleteMany" => {
             let filter = a.document("filter")?
+            let options = mongo.DeleteOptions { more: a.more(FOR_DELETE) }
             a.finish()?
             needs_answers(c)?
-            try { .Ok(.Document(bson.doc().with("deletedCount", if name == "deleteOne" { c.delete_one(filter)? } else { c.delete_many(filter)? }))) } catch { e => .Err(e) }
+            try { .Ok(.Document(bson.doc().with("deletedCount", if name == "deleteOne" { c.delete_one(filter, options)? } else { c.delete_many(filter, options)? }))) } catch { e => .Err(e) }
         },
         "bulkWrite" => {
             let writes = [bulk_item(item)? for item in a.read<Vec<bson.Document>>("requests")? ?? []]
-            let options = mongo.BulkOptions { ordered: a.read<bool>("ordered")? ?? true }
+            let options = mongo.BulkOptions { ordered: a.read<bool>("ordered")? ?? true, more: a.more(FOR_ALL_BULK) }
             a.finish()?
-            needs_answers(c)?
+            if c.session is .Some(_) { needs_answers(c)? }
+            if is_unacknowledged(c) {
+                return try { c.bulk_write_unacknowledged(writes, options)?; .Ok(.Document(bson.doc().with("acknowledged", false))) } catch { e => .Err(e) }
+            }
             try { .Ok(.Document(counts(c.bulk_write(writes, options)?))) } catch { e => .Err(e) }
         },
         "findOneAndUpdate" | "findOneAndReplace" | "findOneAndDelete" => {
@@ -421,9 +436,11 @@ priv fn on_collection(c: mongo.Collection, name: str, mut a: Arguments) -> Resul
     }
 }
 
-/// The driver refuses unacknowledged writes other than inserts.
+priv fn is_unacknowledged(c: mongo.Collection) -> bool { (c.options.write_concern ?? mongo.WriteConcern {}).w == .Some(.Nodes(0)) }
+
+/// The driver refuses unacknowledged writes other than inserts and bulk writes.
 priv fn needs_answers(c: mongo.Collection) fails { Skip } {
-    if (c.options.write_concern ?? mongo.WriteConcern {}).w == .Some(.Nodes(0)) { fail Skip { why: "unacknowledged updates and deletes" } }
+    if is_unacknowledged(c) { fail Skip { why: "unacknowledged updates and deletes" } }
 }
 
 priv fn find_options(mut a: Arguments) -> mongo.FindOptions fails { Skip } {
@@ -867,12 +884,12 @@ priv fn run_operations(
     }
 }
 
-priv const FOR_WATCH: [str; 3] = ["fullDocument", "fullDocumentBeforeChange", "showExpandedEvents"]
+priv const FOR_WATCH: [str; 5] = ["fullDocument", "fullDocumentBeforeChange", "showExpandedEvents", "comment", "collation"]
 
 priv fn open_stream(databases: [NamedDatabase], collections: [NamedCollection], o: bson.Document) -> NamedStream from { databases, collections } needs { mongo.Io, Wire } fails { Skip, mongo.Error } {
     let (a, object) = (arguments_of(o), text(o, "object"))
     let pipeline = a.read<Vec<bson.Document>>("pipeline")? ?? []
-    let options = mongo.WatchOptions { more: a.more(FOR_WATCH) }
+    let options = mongo.WatchOptions { batch_size: a.read<u32>("batchSize")? ?? 0, more: a.more(FOR_WATCH) }
     a.finish()?
     let id = text(o, "saveResultAsEntity")
     for i in 0..collections.len() {

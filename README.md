@@ -5,7 +5,7 @@ MongoDB driver for [Blood](https://blood-lang.org/). A single `mongo.Client` sha
 [Documentation](https://mongo.bloodpkgs.org/) · [Skill for agents](skills/mongo-blood/SKILL.md) · [API reference](docs/reference/index.md) · [Integration tests](#testing) · [Benchmarks](#benchmarks) · [Changelog](CHANGELOG.md)
 
 > [!WARNING]
-> **Not for production yet.** The driver relies on the unaudited TLS and cryptography in Blood 0.0.28 for encryption and authentication.
+> **Not for production yet.** The driver relies on the unaudited TLS and cryptography in Blood 0.0.30 for encryption and authentication.
 
 Tested with MongoDB 7.0, 8.0, 8.3 and 9.0 on standalone servers and replica sets, including MongoDB's [shared driver tests](#testing). Atlas and sharded deployments remain unverified. [See the limits](#limits).
 
@@ -24,10 +24,10 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.4" } }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.6" } }
         Dep {
             name: "mongo"
-            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.3.0" }
+            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.3.1" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

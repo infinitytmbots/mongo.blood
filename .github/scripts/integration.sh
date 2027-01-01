@@ -44,8 +44,9 @@ case "${1:-}" in
         until_ready mongo_eval 'if (!db.hello().isWritablePrimary || !db.adminCommand({getParameter:1,enableTestCommands:1}).enableTestCommands) quit(1)'
         if [[ "$1" == shared || "$1" == specs ]]; then
             test -d "$(specs_root)/source/crud/tests"
-            # The suites that need no server leave ledgers too, so the table covers them all.
-            if [[ "$1" == specs ]]; then blood test --timeout 100 -k 'official' --show-output; fi
+            # The suites that need no server leave ledgers too, so the table covers them all. Without
+            # MONGO_TEST_DNS most of the SRV tests don't run, and the table would call the rest complete.
+            if [[ "$1" == specs ]]; then MONGO_TEST_DNS=1 blood test --timeout 100 -k 'official' --show-output; fi
             MONGO_TEST_SHARED_URL="mongodb://127.0.0.1:$port/?replicaSet=rs0" blood test --timeout 600 -k 'shared driver tests' --show-output
             if [[ "$1" == specs ]]; then
                 echo

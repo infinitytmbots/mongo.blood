@@ -182,15 +182,20 @@ priv fn check_out(c: Client, address: Address, wait: bool, deadline: u64) -> Opt
             (got, s.topology.generation(address), s.pool.drain_retired())
         }
         close_all(move retired)
-        match move taken {
-            .Ok(.Reused { value: conn, ticket }) => {
+        let .Ok(got) = move taken else {
+            if !wait { break .None }
+            pause_until(limit, 1)
+            continue
+        }
+        match move got {
+            .Reused { value: conn, ticket } => {
                 if conn.generation == generation && (since(conn.used_ns, now) < TRUST_IDLE_NS || link_is_quiet(mut conn.link)) {
                     break .Some(Lease { conn, ticket, fresh: false })
                 }
                 give_up(c, move ticket)
                 close_conn(move conn)
             },
-            .Ok(.Create { ticket }) => {
+            .Create { ticket } => {
                 let opened: Result<Conn, Error> = try {
                     .Ok(open_conn(address, c.config, c.roots, c.fake, generation, std.num.min(limit, call_deadline(c.config.connect_timeout_ms)))?)
                 } catch { e => .Err(e) }
@@ -203,10 +208,6 @@ priv fn check_out(c: Client, address: Address, wait: bool, deadline: u64) -> Opt
                         fail e
                     },
                 }
-            },
-            .Err(_) => {
-                if !wait { break .None }
-                pause_until(limit, 1)
             },
         }
     }
@@ -247,16 +248,16 @@ priv fn change_topology(c: Client, change: |mut internal.topology.Topology| -> (
 /// Moves every idle connection to `address` out of the pool.
 priv fn drain(mut conns: pool.KeyedPool<Address, Conn>, address: Address, now: u64, mut out: Vec<Conn>) {
     loop {
-        match move (try conns.acquire(address, now)) {
-            .Ok(.Reused { value, ticket }) => {
+        let .Ok(got) = (try conns.acquire(address, now)) else { break }
+        match move got {
+            .Reused { value, ticket } => {
                 conns.discard(move ticket)
                 out.push(move value)
             },
-            .Ok(.Create { ticket }) => {
+            .Create { ticket } => {
                 conns.discard(move ticket)
                 break
             },
-            .Err(_) => break,
         }
     }
 }

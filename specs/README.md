@@ -58,11 +58,14 @@ It catches a suite that stopped running.
 Set `MONGO_SPEC_LEDGER` to a directory and each suite writes its counts there as JSON:
 
 ```sh
-MONGO_SPEC_LEDGER=specs/results blood test -k official
+MONGO_TEST_DNS=1 MONGO_SPEC_LEDGER=specs/results blood test -k official
 MONGO_SPEC_LEDGER=specs/results bash .github/scripts/integration.sh shared
 ```
 
-With it unset the tests write nothing, so an ordinary `blood test` leaves no files behind.
+`MONGO_TEST_DNS=1` lets the SRV tests ask public name servers. Without it most of them don't run,
+and the table counts only the rest.
+
+With `MONGO_SPEC_LEDGER` unset the tests write nothing, so an ordinary `blood test` leaves no files behind.
 A ledger entry holds counts and names the suite it belongs to. What that suite is called and
 which layer it sits in stays in `config.json`, so the two can't disagree. A suite that both
 runners cover, such as read/write concern, produces one entry per runner.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Moves this repository to the newest Blood once that no longer accepts the version in `toolchain`, step by step:
-#   versions  Finds out whether there is something to do. If so, `pin` and `newest` go to $GITHUB_OUTPUT.
+# Moves this repository to the newest Blood, step by step:
+#   versions  Finds out whether there is a newer one than `toolchain`. If so, `pin` and `newest` go to $GITHUB_OUTPUT.
 #   change    Changes the files, with PIN and NEWEST from the first step, and writes the changes to a patch.
 #   check     Runs `blood check` everywhere.
 #   propose   Opens a pull request with that patch, and starts the tests on it. TESTS says whether `check` worked:
@@ -21,17 +21,14 @@ versions() {
     pin=$(sed -nE "s/^ *toolchain: \"($number)\".*/\1/p" "$manifest")
     newest=$(gh api repos/anomalyco/blood/releases/latest --jq .tag_name)
     newest=${newest#v}
-    # Blood keeps the oldest version that a project may ask for in its own code.
-    source="https://raw.githubusercontent.com/anomalyco/blood/v$newest/compiler/drive_core/toolchain/dispatch.blood"
-    oldest=$(curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 "$source" | sed -nE "s/^.*const OLDEST_CHECKOUT_PIN: str = \"($number)\".*/\1/p")
-    for one in "$pin" "$newest" "$oldest"; do
+    for one in "$pin" "$newest"; do
         if [[ ! "$one" =~ ^$number$ ]]; then
-            echo "::error::Can't read the versions: this repository '$pin', newest '$newest', oldest allowed '$oldest'. If Blood has moved the number, change $0."
+            echo "::error::Can't read the versions: this repository '$pin', newest '$newest'."
             exit 1
         fi
     done
-    echo "This repository asks for Blood $pin. The newest is $newest, which accepts $oldest and later."
-    if [[ "$(printf '%s\n' "$pin" "$oldest" | sort -V | head -n 1)" == "$oldest" ]]; then exit 0; fi
+    echo "This repository asks for Blood $pin. The newest is $newest."
+    if [[ "$(printf '%s\n' "$pin" "$newest" | sort -V | tail -n 1)" == "$pin" ]]; then exit 0; fi
     # Whoever closes one doesn't want to see it again. A fork can have a branch with this name, too.
     seen=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "blood-$newest" --state all --json number,isCrossRepository \
         --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
@@ -49,8 +46,9 @@ change() {
     for project in $PROJECTS; do
         (
             cd "$project"
-            blood pkg update
-            # What this can't change is for a person, and `blood check` finds most of it.
+            # What these can't change is for a person, and the pull request says so. A new Blood can refuse to read
+            # the manifest of an older one, for example.
+            blood pkg update 2>&1 | tee -a "$notes" || true
             blood rewrite --to "$NEWEST" --from "$PIN" --apply --allow-dirty 2>&1 | tee -a "$notes" || true
         )
     done
@@ -61,7 +59,7 @@ change() {
         # It fixes only some of what it finds, and nothing in code that doesn't compile. The tests show the rest.
         (cd "$project" && blood lint --fix) || true
     done
-    if [[ -f .github/scripts/api_docs.py ]]; then python3 .github/scripts/api_docs.py; fi
+    if [[ -f .github/scripts/api_docs.py ]]; then python3 .github/scripts/api_docs.py || true; fi
     git diff --stat
     git diff --binary --no-renames > "$patch"
 }
@@ -89,7 +87,7 @@ propose() {
         exit 1
     fi
     {
-        echo "[Blood $NEWEST](https://github.com/anomalyco/blood/releases/tag/v$NEWEST) refuses to work in projects for $PIN, which this repository asks for."
+        echo "[Blood $NEWEST](https://github.com/anomalyco/blood/releases/tag/v$NEWEST) is out. This repository asks for $PIN."
         echo
         if [[ "$TESTS" == success ]]; then
             echo '`blood check` accepts the code. The tests run on this pull request: see the checks below.'
@@ -98,7 +96,7 @@ propose() {
             quote "$errors"
         fi
         if [[ -s "$notes" ]]; then
-            printf '\n<details><summary>What <code>blood rewrite</code> says</summary>\n'
+            printf '\n<details><summary>What <code>blood pkg update</code> and <code>blood rewrite</code> say</summary>\n'
             quote "$notes"
             printf '\n</details>\n'
         fi
@@ -110,8 +108,20 @@ propose() {
     git commit -qm "$title"
     # Without a pull request, the branch can only be from a run that failed.
     git push -q --force origin "$branch"
-    gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "$title" --body-file "$body"
+    if ! url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "$title" --body-file "$body"); then
+        echo "::error::Can't open the pull request for the branch $branch. Is \"Allow GitHub Actions to create and approve pull requests\" on, under Settings, Actions, General?"
+        exit 1
+    fi
+    echo "$url"
     gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
+    # Closes the older updates that this workflow has opened, unless somebody has added commits to one.
+    older=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --state open --limit 100 \
+        --json number,author,headRefName,isCrossRepository,commits --jq '
+            def version: ltrimstr("blood-") | split(".") | map(tonumber);
+            .[] | select((.isCrossRepository | not) and .author.is_bot and .author.login == "app/github-actions"
+                and (.headRefName | test("^blood-[0-9]+[.][0-9]+[.][0-9]+$")) and (.commits | length) == 1)
+            | select((.headRefName | version) < (env.NEWEST | version)) | .number')
+    for one in $older; do gh pr close "$one" --repo "$GITHUB_REPOSITORY" --comment "Replaced by $url."; done
 }
 
 case "${1:-}" in

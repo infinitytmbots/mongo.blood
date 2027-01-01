@@ -1,6 +1,6 @@
 title: "MongoDB driver for Blood language"
 description: "mongo is a MongoDB driver for the Blood programming language, with transactions, change streams, connection pooling and replica set failover."
-version: 0.3.0
+version: 0.3.1
 remote_theme: just-the-docs/just-the-docs@v0.12.0
 plugins: [jekyll-remote-theme, jekyll-sitemap]
 url: https://mongo.bloodpkgs.org

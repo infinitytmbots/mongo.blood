@@ -1,0 +1,176 @@
+/// Options of every operation: what reaches the server, and what is refused before that.
+namespace mongo.tests
+
+priv fn noted(text: str) -> bson.Document { bson.doc().with("comment", text) }
+priv fn english() -> bson.Document { bson.doc().with("locale", "en").with("strength", 2i32) }
+priv fn affected(n: i32) -> mongo.FakeReply { .Document(bson.doc().with("n", n).with("nModified", n)) }
+
+/// The last command that the server received.
+priv fn last(fake: mongo.Fake) -> bson.Document {
+    let sent = fake.sent()
+    sent[sent.len() - 1].command.clone()
+}
+
+priv fn statements(command: bson.Document, field: str) -> Vec<bson.Document> { command.get<Vec<bson.Document>>(field) ?? [] }
+
+test "counts take collation, hint, comment, skip and limit" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        fake.reply("aggregate", .Documents([bson.doc().with("n", 2i32)]))
+        let more = noted("nightly").with("hint", "name_1").with("collation", english())
+        assert pets.count_documents(bson.doc(), mongo.CountOptions { skip: 3, limit: 5, more })? == 2
+        let sent = last(fake)
+        assert [s.entries()[0].key.clone() for s in statements(sent, "pipeline")] == [r"$match", r"$skip", r"$limit", r"$group"]
+        assert statements(sent, "pipeline")[1].get<i64>(r"$skip")? == 3 && statements(sent, "pipeline")[2].get<i64>(r"$limit")? == 5
+        assert sent.get<str>("comment")? == "nightly" && sent.get<str>("hint")? == "name_1" && sent.get<bson.Document>("collation")? == english()
+
+        fake.reply("count", .Document(bson.doc().with("n", 9i32)))
+        assert pets.estimated_document_count(mongo.EstimatedCountOptions { more: noted("fast") })? == 9
+        assert last(fake).get<str>("comment")? == "fast"
+    }
+}
+
+test "distinct takes collation, hint and comment" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        fake.reply("distinct", .Document(bson.doc().with("values", bson.array(["a"]))))
+        let more = noted("names").with("collation", english()).with("hint", "name_1")
+        assert pets.distinct<str>("name", bson.doc(), mongo.DistinctOptions { more })? == ["a"]
+        assert last(fake).get<str>("comment")? == "names" && last(fake).get<bson.Document>("collation")? == english()
+        assert last(fake).get<str>("hint")? == "name_1"
+    }
+}
+
+test "an update keeps options of the statement apart from options of the command" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        fake.reply("update", affected(1))
+        let more = noted("rename").with("let", bson.doc().with("x", 1i32)).with("bypassDocumentValidation", true).with("hint", "name_1").with("collation", english())
+        pets.update_one(bson.doc(), bson.doc().with(r"$set", bson.doc().with("name", "Bo")), mongo.UpdateOptions { more })?
+        let sent = last(fake)
+        let one = statements(sent, "updates")[0]
+        assert sent.get<str>("comment")? == "rename" && sent.get<bson.Document>("let")? == bson.doc().with("x", 1i32) && sent.get<bool>("bypassDocumentValidation")?
+        assert one.get<str>("hint")? == "name_1" && one.get<bson.Document>("collation")? == english()
+        assert !sent.contains("hint") && !sent.contains("collation") && !one.contains("comment") && !one.contains("let")
+    }
+}
+
+test "deletes take collation, hint, comment and let" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        let options = mongo.DeleteOptions { more: noted("purge").with("let", bson.doc().with("x", 1i32)).with("hint", "name_1").with("collation", english()) }
+        for many in [false, true] {
+            fake.reply("delete", affected(1))
+            assert (if many { pets.delete_many(bson.doc(), options)? } else { pets.delete_one(bson.doc(), options)? }) == 1
+            let sent = last(fake)
+            let one = statements(sent, "deletes")[0]
+            assert sent.get<str>("comment")? == "purge" && sent.get<bson.Document>("let")? == bson.doc().with("x", 1i32)
+            assert one.get<str>("hint")? == "name_1" && one.get<bson.Document>("collation")? == english() && one.get<i32>("limit")? == (if many { 0i32 } else { 1i32 })
+        }
+    }
+}
+
+test "inserts take a comment, and insert_many can go on after an error" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        let more = noted("import").with("bypassDocumentValidation", true)
+        pets.insert_one(Pet { id: 1, name: "Rex" }, mongo.InsertOptions { more: more.clone() })?
+        assert last(fake).get<str>("comment")? == "import" && last(fake).get<bool>("bypassDocumentValidation")? && last(fake).get<bool>("ordered")?
+        let ids = pets.insert_many([Pet { id: 2, name: "Bo" }, Pet { id: 3, name: "Cy" }], mongo.InsertOptions { ordered: false, more })?
+        assert ids.len() == 2 && last(fake).get<str>("comment")? == "import" && !last(fake).get<bool>("ordered")?
+    }
+}
+
+test "each write of a bulk has its own options, and the commands share the others" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        fake.reply("update", affected(3))
+        fake.reply("delete", affected(1))
+        let hint = bson.doc().with("hint", "name_1")
+        let (set, none) = (bson.doc().with(r"$set", bson.doc().with("tags.$$[t]", "x")), bson.doc())
+        let options = mongo.BulkOptions { more: noted("tidy").with("let", bson.doc().with("x", 1i32)).with("bypassDocumentValidation", true) }
+        pets.bulk_write([
+            .Insert(bson.doc().with("_id", 1i32)),
+            .UpdateOne { filter: none.clone(), update: set, array_filters: [bson.doc().with("t", "y")], more: hint.clone().with("sort", bson.doc().with("name", 1i32)) },
+            .UpdateMany { filter: none.clone(), pipeline: [bson.doc().with(r"$unset", "age")], upsert: true },
+            .ReplaceOne { filter: none.clone(), replacement: bson.doc().with("name", "Bo"), more: bson.doc().with("collation", english()) },
+            .DeleteMany { filter: none, more: hint },
+        ], options)?
+        let sent = fake.sent()
+        assert [s.name() for s in sent] == ["insert", "update", "delete"]
+        for s in sent { assert s.command.get<str>("comment")? == "tidy" }
+        // The server refuses options that a command doesn't know.
+        assert [s.command.contains("let") for s in sent] == [false, true, true]
+        assert [s.command.contains("bypassDocumentValidation") for s in sent] == [true, true, false]
+        let updates = statements(sent[1].command, "updates")
+        assert updates[0].get<Vec<bson.Document>>("arrayFilters")?.len() == 1 && updates[0].get<str>("hint")? == "name_1" && updates[0].contains("sort")
+        assert updates[1].get<Vec<bson.Document>>("u")? == [bson.doc().with(r"$unset", "age")] && updates[1].get<bool>("upsert")? && !updates[1].contains("hint")
+        assert updates[2].get<bson.Document>("collation")? == english() && !updates[2].contains("upsert")
+        assert statements(sent[2].command, "deletes")[0].get<str>("hint")? == "name_1"
+    }
+}
+
+test "a comment stays with the cursor and the change stream" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        let first = mongo.FakeReply.Document(bson.doc().with("cursor", bson.doc().with("id", 9i64).with("firstBatch", bson.array([bson.doc().with("_id", 1i32)]))))
+        fake.reply("find", first.clone())
+        fake.reply("getMore", .Documents([]))
+        assert pets.find(bson.doc(), mongo.FindOptions { more: noted("report") })?.all<bson.Document>()?.len() == 1
+        assert last(fake).contains("getMore") && last(fake).get<str>("comment")? == "report"
+
+        fake.reply("aggregate", first)
+        fake.reply("getMore", .Documents([]))
+        assert pets.aggregate([])?.all<bson.Document>()?.len() == 1
+        assert !last(fake).contains("comment")
+
+        fake.reply("getMore", .Documents([bson.doc().with("_id", bson.doc().with("_data", "a1"))]))
+        fake.reply("aggregate", .Document(bson.doc().with("cursor", bson.doc().with("id", 9i64).with("firstBatch", bson.array<bson.Document>([])))))
+        let stream = pets.watch([], mongo.WatchOptions { batch_size: 7, more: noted("feed").with("collation", english()) })?
+        defer stream.close()
+        let opened = last(fake)
+        assert opened.get<str>("comment")? == "feed" && opened.get<bson.Document>("collation")? == english() && opened.get<bson.Document>("cursor")?.get<i32>("batchSize")? == 7
+        assert statements(opened, "pipeline")[0].get<bson.Document>(r"$changeStream")?.is_empty()
+        assert stream.next<bson.Document>(50)?.is_some()
+        assert last(fake).get<str>("comment")? == "feed" && last(fake).get<i32>("batchSize")? == 7
+    }
+}
+
+test "options that an operation doesn't know never reach the server" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        let (none, bad) = (bson.doc(), bson.doc().with("writeConcern", bson.doc().with("w", 0i32)))
+        let set = bson.doc().with(r"$set", bson.doc().with("a", 1i32))
+        assert (try pets.count_documents(none, mongo.CountOptions { more: bad.clone() })) is .Err(.Argument(_))
+        assert (try pets.estimated_document_count(mongo.EstimatedCountOptions { more: bad.clone() })) is .Err(.Argument(_))
+        assert (try pets.distinct<str>("a", none, mongo.DistinctOptions { more: bad.clone() })) is .Err(.Argument(_))
+        assert (try pets.insert_one(none, mongo.InsertOptions { more: bad.clone() })) is .Err(.Argument(_))
+        assert (try pets.insert_many([none.clone()], mongo.InsertOptions { more: bad.clone() })) is .Err(.Argument(_))
+        assert (try pets.update_one(none, set, mongo.UpdateOptions { more: bad.clone() })) is .Err(.Argument(_))
+        assert (try pets.delete_one(none, mongo.DeleteOptions { more: bad.clone() })) is .Err(.Argument(_))
+        assert (try pets.bulk_write([.DeleteOne { filter: none.clone() }], mongo.BulkOptions { more: bad.clone() })) is .Err(.Argument(_))
+        // A comment belongs to the whole command, so one write can't have its own.
+        assert (try pets.bulk_write([.DeleteOne { filter: none.clone(), more: noted("x") }])) is .Err(.Argument(_))
+        assert (try pets.bulk_write([.UpdateOne { filter: none.clone(), update: set.clone(), more: noted("x") }])) is .Err(.Argument(_))
+        // An update is either a document or a pipeline.
+        assert (try pets.bulk_write([.UpdateOne { filter: none.clone(), update: set, pipeline: [bson.doc().with(r"$unset", "a")] }])) is .Err(.Argument(_))
+        assert (try pets.bulk_write([.UpdateOne { filter: none.clone() }])) is .Err(.Argument(_))
+        assert fake.sent().is_empty()
+    }
+}

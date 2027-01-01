@@ -52,7 +52,7 @@ The first document that matches, as a `T`.
 <h2 id="collection-count-documents">Collection.count_documents</h2>
 
 ```rust
-pub fn Collection.count_documents(c: Collection, filter: bson.Document) -> u64 needs { Io } fails { Error }
+pub fn Collection.count_documents(c: Collection, filter: bson.Document, options: CountOptions = CountOptions {}) -> u64 needs { Io } fails { Error }
 ```
 
 Counts the documents that match, by looking at each of them.
@@ -60,7 +60,7 @@ Counts the documents that match, by looking at each of them.
 <h2 id="collection-estimated-document-count">Collection.estimated_document_count</h2>
 
 ```rust
-pub fn Collection.estimated_document_count(c: Collection) -> u64 needs { Io } fails { Error }
+pub fn Collection.estimated_document_count(c: Collection, options: EstimatedCountOptions = EstimatedCountOptions {}) -> u64 needs { Io } fails { Error }
 ```
 
 The number of documents according to the collection's metadata. Fast, but it can be off after
@@ -69,7 +69,7 @@ a crash or on a sharded cluster.
 <h2 id="collection-distinct">Collection.distinct</h2>
 
 ```rust
-pub fn Collection.distinct<T: bson.Decode>(c: Collection, field: str, filter: bson.Document) -> Vec<T> from {} needs { Io } fails { Error }
+pub fn Collection.distinct<T: bson.Decode>(c: Collection, field: str, filter: bson.Document, options: DistinctOptions = DistinctOptions {}) -> Vec<T> from {} needs { Io } fails { Error }
 ```
 
 The different values of `field` in the documents that match.
@@ -85,7 +85,7 @@ Runs an aggregation pipeline.
 <h2 id="collection-insert-one">Collection.insert_one</h2>
 
 ```rust
-pub fn Collection.insert_one<T: bson.Encode>(c: Collection, document: T) -> bson.Value from {} needs { Io } fails { Error }
+pub fn Collection.insert_one<T: bson.Encode>(c: Collection, document: T, options: InsertOptions = InsertOptions {}) -> bson.Value from {} needs { Io } fails { Error }
 ```
 
 Inserts one document and returns its `_id`, which is added if the document has none.
@@ -93,11 +93,11 @@ Inserts one document and returns its `_id`, which is added if the document has n
 <h2 id="collection-insert-many">Collection.insert_many</h2>
 
 ```rust
-pub fn Collection.insert_many<T: bson.Encode>(c: Collection, documents: [T]) -> Vec<bson.Value> from {} needs { Io } fails { Error }
+pub fn Collection.insert_many<T: bson.Encode>(c: Collection, documents: [T], options: InsertOptions = InsertOptions {}) -> Vec<bson.Value> from {} needs { Io } fails { Error }
 ```
 
 Inserts documents in order and returns their `_id`s. Stops at the first that fails, with
-`Error.Write`. To try all of them, use [`Collection.bulk_write`](collection.html#collection-bulk-write).
+`Error.Write`. To try all of them, turn `InsertOptions.ordered` off.
 
 <h2 id="collection-update-one">Collection.update_one</h2>
 
@@ -127,7 +127,7 @@ Replaces everything but the `_id` of the first document that matches.
 <h2 id="collection-delete-one">Collection.delete_one</h2>
 
 ```rust
-pub fn Collection.delete_one(c: Collection, filter: bson.Document) -> u64 needs { Io } fails { Error }
+pub fn Collection.delete_one(c: Collection, filter: bson.Document, options: DeleteOptions = DeleteOptions {}) -> u64 needs { Io } fails { Error }
 ```
 
 Deletes the first document that matches, and returns how many were deleted.
@@ -135,7 +135,7 @@ Deletes the first document that matches, and returns how many were deleted.
 <h2 id="collection-delete-many">Collection.delete_many</h2>
 
 ```rust
-pub fn Collection.delete_many(c: Collection, filter: bson.Document) -> u64 needs { Io } fails { Error }
+pub fn Collection.delete_many(c: Collection, filter: bson.Document, options: DeleteOptions = DeleteOptions {}) -> u64 needs { Io } fails { Error }
 ```
 
 Deletes every document that matches, and returns how many. An empty filter matches all of them.
@@ -264,6 +264,55 @@ pub struct AggregateOptions {
 }
 ```
 
+<h2 id="countoptions">CountOptions</h2>
+
+```rust
+pub struct CountOptions {
+    pub skip: u64 = 0,
+    /// Stop counting here. 0 counts all.
+    pub limit: u64 = 0,
+    /// Additional options: `collation`, `hint` and `comment`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+Options for [`Collection.count_documents`](collection.html#collection-count-documents).
+
+<h2 id="estimatedcountoptions">EstimatedCountOptions</h2>
+
+```rust
+pub struct EstimatedCountOptions {
+    /// Additional options: `comment`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+Options for [`Collection.estimated_document_count`](collection.html#collection-estimated-document-count).
+
+<h2 id="distinctoptions">DistinctOptions</h2>
+
+```rust
+pub struct DistinctOptions {
+    /// Additional options: `collation`, `comment` and, from MongoDB 7.1, `hint`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+Options for [`Collection.distinct`](collection.html#collection-distinct).
+
+<h2 id="insertoptions">InsertOptions</h2>
+
+```rust
+pub struct InsertOptions {
+    /// Stop at the first document that fails. `false` tries all of them, in any order.
+    pub ordered: bool = true,
+    /// Additional options: `comment` and `bypassDocumentValidation`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+Options for [`Collection.insert_one`](collection.html#collection-insert-one) and [`Collection.insert_many`](collection.html#collection-insert-many).
+
 <h2 id="updateoptions">UpdateOptions</h2>
 
 ```rust
@@ -272,10 +321,21 @@ pub struct UpdateOptions {
     pub upsert: bool = false,
     /// Conditions for the `$[name]` placeholders of the update.
     pub array_filters: Vec<bson.Document> = [],
-    /// Additional options for `update`, such as `hint` or `collation`.
+    /// Additional options for `update`, such as `hint`, `collation` or `comment`.
     pub more: bson.Document = bson.Document.new(),
 }
 ```
+
+<h2 id="deleteoptions">DeleteOptions</h2>
+
+```rust
+pub struct DeleteOptions {
+    /// Additional options: `collation`, `hint`, `comment` and `let`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+Options for [`Collection.delete_one`](collection.html#collection-delete-one) and [`Collection.delete_many`](collection.html#collection-delete-many).
 
 <h2 id="updateresult">UpdateResult</h2>
 
@@ -329,23 +389,34 @@ pub struct IndexOptions {
 ```rust
 pub enum Write {
     Insert(bson.Document),
-    UpdateOne { filter: bson.Document, update: bson.Document, upsert: bool },
-    UpdateMany { filter: bson.Document, update: bson.Document, upsert: bool },
-    ReplaceOne { filter: bson.Document, replacement: bson.Document, upsert: bool },
-    DeleteOne { filter: bson.Document },
-    DeleteMany { filter: bson.Document },
+    UpdateOne {
+        filter: bson.Document, update: bson.Document = bson.Document.new(), upsert: bool = false,
+        pipeline: Vec<bson.Document> = [], array_filters: Vec<bson.Document> = [], more: bson.Document = bson.Document.new(),
+    },
+    UpdateMany {
+        filter: bson.Document, update: bson.Document = bson.Document.new(), upsert: bool = false,
+        pipeline: Vec<bson.Document> = [], array_filters: Vec<bson.Document> = [], more: bson.Document = bson.Document.new(),
+    },
+    ReplaceOne { filter: bson.Document, replacement: bson.Document, upsert: bool = false, more: bson.Document = bson.Document.new() },
+    DeleteOne { filter: bson.Document, more: bson.Document = bson.Document.new() },
+    DeleteMany { filter: bson.Document, more: bson.Document = bson.Document.new() },
 }
 ```
 
 One write of a [`Collection.bulk_write`](collection.html#collection-bulk-write).
 
+An update has either `update`, with operators such as `$set`, or the stages of a `pipeline`.
+`more` takes `collation` and `hint`, and `sort` where only one document changes.
+
 <h2 id="bulkoptions">BulkOptions</h2>
 
 ```rust
-@derive(Copy)
 pub struct BulkOptions {
     /// Stop at the first error. `false` tries every write, in any order.
     pub ordered: bool = true,
+    /// Additional options for all writes: `comment`, `let` and `bypassDocumentValidation`. Each
+    /// reaches the kinds of writes that it can apply to.
+    pub more: bson.Document = bson.Document.new(),
 }
 ```
 

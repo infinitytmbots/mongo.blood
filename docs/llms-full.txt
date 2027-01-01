@@ -12,7 +12,7 @@ Source: https://mongo.bloodpkgs.org/
 
 This example connects to a local MongoDB server, inserts a document and reads it back with [bson](https://bson.bloodpkgs.org/).
 
-> **Not for production yet.** The driver uses Blood 0.0.28 for TLS and cryptography. Neither has been audited.
+> **Not for production yet.** The driver uses Blood 0.0.30 for TLS and cryptography. Neither has been audited.
 
 Tests cover MongoDB 7.0, 8.0, 8.3 and 9.0, on standalone servers and replica sets. Atlas and sharded clusters remain [unverified](https://mongo.bloodpkgs.org/security-and-limits.html).
 
@@ -35,10 +35,10 @@ Package {
     name: "app"
     entry: "app.main"
     deps: [
-        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.4" } }
+        Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.6" } }
         Dep {
             name: "mongo"
-            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.3.0" }
+            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.3.1" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
@@ -204,7 +204,7 @@ The borrowed document is valid until the next `advance`. To keep it, call `curso
 
 ## Insert
 
-`insert_one` returns the document's `_id` and adds one if it has none. `insert_many` batches a list of documents into one or more requests.
+`insert_one` returns the document's `_id` and adds one if it has none. `insert_many` batches a list of documents into one or more requests. It stops at the first document that fails. With `InsertOptions { ordered: false }`, it tries all of them.
 
 ## Update
 
@@ -241,6 +241,8 @@ fn tidy(books: mongo.Collection) -> mongo.BulkResult needs { mongo.Io } fails { 
 
 Writes run in order and stop at the first error. With `BulkOptions { ordered: false }`, all of them are tried.
 
+`upsert` can be left out if it is `false`. An update also takes `array_filters`, and a list of pipeline stages in `pipeline` instead of `update`. `hint`, `collation` and `sort` go in the `more` of a write, and `comment`, `let` and `bypassDocumentValidation` in the `more` of `BulkOptions`.
+
 ## Aggregate
 
 ```rust
@@ -273,15 +275,31 @@ fn find_title(books: mongo.Collection, title: str) -> Option<Book> needs { mongo
 }
 ```
 
+A `comment` shows up in the server's logs and profiler, which helps to find where a slow operation comes from.
+
+```rust
+fn retire(books: mongo.Collection) -> u64 needs { mongo.Io } fails { mongo.Error } {
+    let more = bson.doc().with("hint", "title_1").with("comment", "nightly clean-up")
+    books.delete_many(bson.doc().with("retired", true), mongo.DeleteOptions { more })?
+}
+```
+
 | Operation | Additional keys |
 |---|---|
 | `find`, `find_one` | `collation`, `hint`, `comment`, `let`, `min`, `max`, `allowDiskUse`, `returnKey`, `showRecordId`, `noCursorTimeout`, `allowPartialResults` |
 | `aggregate` | `collation`, `hint`, `comment`, `let`, `allowDiskUse`, `bypassDocumentValidation` |
-| Update and replacement | `collation`, `hint`, `sort` |
+| `count_documents`, `distinct` | `collation`, `hint`, `comment` |
+| `estimated_document_count` | `comment` |
+| `insert_one`, `insert_many` | `comment`, `bypassDocumentValidation` |
+| `update_one`, `update_many`, `replace_one` | `collation`, `hint`, `sort`, `comment`, `let`, `bypassDocumentValidation` |
+| `delete_one`, `delete_many` | `collation`, `hint`, `comment`, `let` |
+| `BulkOptions` of `bulk_write` | `comment`, `let`, `bypassDocumentValidation` |
+| One update or replacement of a `bulk_write` | `collation`, `hint`, `sort` |
+| One delete of a `bulk_write` | `collation`, `hint` |
 | `find_one_and_*` | `collation`, `hint`, `comment`, `let`, `arrayFilters`, `bypassDocumentValidation` |
 | `create_index` | `collation`, `weights`, `sparse`, `hidden`, `wildcardProjection`, `default_language`, `language_override`, `textIndexVersion`, `2dsphereIndexVersion`, `bits`, `min`, `max`, `storageEngine`, `v`, `background` |
 | `create_collection` options | `capped`, `size`, `max`, `validator`, `validationLevel`, `validationAction`, `collation`, `timeseries`, `expireAfterSeconds`, `clusteredIndex`, `changeStreamPreAndPostImages`, `indexOptionDefaults`, `storageEngine`, `viewOn`, `pipeline`, `comment` |
-| `watch` | `startAfter`, `startAtOperationTime`, `fullDocumentBeforeChange`, `showExpandedEvents`, `fullDocument` |
+| `watch` | `startAfter`, `startAtOperationTime`, `fullDocumentBeforeChange`, `showExpandedEvents`, `fullDocument`, `comment`, `collation` |
 
 Duplicate or unsupported keys return `Error.Argument` before the driver sends the command. Server version and operation restrictions still apply. Choose only one starting position for a change stream.
 
@@ -533,7 +551,7 @@ CI tests MongoDB 7.0, 8.0, 8.3 and 9.0: replica sets with injected failures, com
 
 `mongodb://` uses plain text by default. Set `tls=true` to enable TLS. `mongodb+srv://` enables it by default. The driver checks the certificate and host name and never falls back to plain text. Invalid values for `tls`, `ssl` or `tlsCAFile` fail the connection.
 
-Blood 0.0.28 supports TLS 1.3 only. The runtime's TLS and cryptography are unaudited. Use a test deployment.
+Blood 0.0.30 supports TLS 1.3 only. The runtime's TLS and cryptography are unaudited. Use a test deployment.
 
 Set `authMechanism=SCRAM-SHA-256` to require that mechanism. Otherwise negotiation can select SCRAM-SHA-1. Empty, repeated or invalid mechanism settings fail. SCRAM-SHA-256 passwords must be printable ASCII because the driver lacks Unicode SASLprep.
 
@@ -621,7 +639,9 @@ pub struct WatchOptions {
     pub resume_after: Option<bson.Document> = .None,
     /// Send the whole document with each update, as it is by then, and not just what changed.
     pub full_document: bool = false,
-    /// Additional change stream settings such as `startAtOperationTime`.
+    /// Events per round trip.
+    pub batch_size: u32 = 0,
+    /// Additional settings, such as `startAtOperationTime`, `comment` or `collation`.
     pub more: bson.Document = bson.Document.new(),
 }
 ```
@@ -751,7 +771,7 @@ The first document that matches, as a `T`.
 ## Collection.count_documents
 
 ```rust
-pub fn Collection.count_documents(c: Collection, filter: bson.Document) -> u64 needs { Io } fails { Error }
+pub fn Collection.count_documents(c: Collection, filter: bson.Document, options: CountOptions = CountOptions {}) -> u64 needs { Io } fails { Error }
 ```
 
 Counts the documents that match, by looking at each of them.
@@ -759,7 +779,7 @@ Counts the documents that match, by looking at each of them.
 ## Collection.estimated_document_count
 
 ```rust
-pub fn Collection.estimated_document_count(c: Collection) -> u64 needs { Io } fails { Error }
+pub fn Collection.estimated_document_count(c: Collection, options: EstimatedCountOptions = EstimatedCountOptions {}) -> u64 needs { Io } fails { Error }
 ```
 
 The number of documents according to the collection's metadata. Fast, but it can be off after
@@ -768,7 +788,7 @@ a crash or on a sharded cluster.
 ## Collection.distinct
 
 ```rust
-pub fn Collection.distinct<T: bson.Decode>(c: Collection, field: str, filter: bson.Document) -> Vec<T> from {} needs { Io } fails { Error }
+pub fn Collection.distinct<T: bson.Decode>(c: Collection, field: str, filter: bson.Document, options: DistinctOptions = DistinctOptions {}) -> Vec<T> from {} needs { Io } fails { Error }
 ```
 
 The different values of `field` in the documents that match.
@@ -784,7 +804,7 @@ Runs an aggregation pipeline.
 ## Collection.insert_one
 
 ```rust
-pub fn Collection.insert_one<T: bson.Encode>(c: Collection, document: T) -> bson.Value from {} needs { Io } fails { Error }
+pub fn Collection.insert_one<T: bson.Encode>(c: Collection, document: T, options: InsertOptions = InsertOptions {}) -> bson.Value from {} needs { Io } fails { Error }
 ```
 
 Inserts one document and returns its `_id`, which is added if the document has none.
@@ -792,11 +812,11 @@ Inserts one document and returns its `_id`, which is added if the document has n
 ## Collection.insert_many
 
 ```rust
-pub fn Collection.insert_many<T: bson.Encode>(c: Collection, documents: [T]) -> Vec<bson.Value> from {} needs { Io } fails { Error }
+pub fn Collection.insert_many<T: bson.Encode>(c: Collection, documents: [T], options: InsertOptions = InsertOptions {}) -> Vec<bson.Value> from {} needs { Io } fails { Error }
 ```
 
 Inserts documents in order and returns their `_id`s. Stops at the first that fails, with
-`Error.Write`. To try all of them, use [`Collection.bulk_write`](https://mongo.bloodpkgs.org/reference/collection.html#collection-bulk-write).
+`Error.Write`. To try all of them, turn `InsertOptions.ordered` off.
 
 ## Collection.update_one
 
@@ -826,7 +846,7 @@ Replaces everything but the `_id` of the first document that matches.
 ## Collection.delete_one
 
 ```rust
-pub fn Collection.delete_one(c: Collection, filter: bson.Document) -> u64 needs { Io } fails { Error }
+pub fn Collection.delete_one(c: Collection, filter: bson.Document, options: DeleteOptions = DeleteOptions {}) -> u64 needs { Io } fails { Error }
 ```
 
 Deletes the first document that matches, and returns how many were deleted.
@@ -834,7 +854,7 @@ Deletes the first document that matches, and returns how many were deleted.
 ## Collection.delete_many
 
 ```rust
-pub fn Collection.delete_many(c: Collection, filter: bson.Document) -> u64 needs { Io } fails { Error }
+pub fn Collection.delete_many(c: Collection, filter: bson.Document, options: DeleteOptions = DeleteOptions {}) -> u64 needs { Io } fails { Error }
 ```
 
 Deletes every document that matches, and returns how many. An empty filter matches all of them.
@@ -963,6 +983,55 @@ pub struct AggregateOptions {
 }
 ```
 
+## CountOptions
+
+```rust
+pub struct CountOptions {
+    pub skip: u64 = 0,
+    /// Stop counting here. 0 counts all.
+    pub limit: u64 = 0,
+    /// Additional options: `collation`, `hint` and `comment`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+Options for [`Collection.count_documents`](https://mongo.bloodpkgs.org/reference/collection.html#collection-count-documents).
+
+## EstimatedCountOptions
+
+```rust
+pub struct EstimatedCountOptions {
+    /// Additional options: `comment`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+Options for [`Collection.estimated_document_count`](https://mongo.bloodpkgs.org/reference/collection.html#collection-estimated-document-count).
+
+## DistinctOptions
+
+```rust
+pub struct DistinctOptions {
+    /// Additional options: `collation`, `comment` and, from MongoDB 7.1, `hint`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+Options for [`Collection.distinct`](https://mongo.bloodpkgs.org/reference/collection.html#collection-distinct).
+
+## InsertOptions
+
+```rust
+pub struct InsertOptions {
+    /// Stop at the first document that fails. `false` tries all of them, in any order.
+    pub ordered: bool = true,
+    /// Additional options: `comment` and `bypassDocumentValidation`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+Options for [`Collection.insert_one`](https://mongo.bloodpkgs.org/reference/collection.html#collection-insert-one) and [`Collection.insert_many`](https://mongo.bloodpkgs.org/reference/collection.html#collection-insert-many).
+
 ## UpdateOptions
 
 ```rust
@@ -971,10 +1040,21 @@ pub struct UpdateOptions {
     pub upsert: bool = false,
     /// Conditions for the `$[name]` placeholders of the update.
     pub array_filters: Vec<bson.Document> = [],
-    /// Additional options for `update`, such as `hint` or `collation`.
+    /// Additional options for `update`, such as `hint`, `collation` or `comment`.
     pub more: bson.Document = bson.Document.new(),
 }
 ```
+
+## DeleteOptions
+
+```rust
+pub struct DeleteOptions {
+    /// Additional options: `collation`, `hint`, `comment` and `let`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+Options for [`Collection.delete_one`](https://mongo.bloodpkgs.org/reference/collection.html#collection-delete-one) and [`Collection.delete_many`](https://mongo.bloodpkgs.org/reference/collection.html#collection-delete-many).
 
 ## UpdateResult
 
@@ -1028,23 +1108,34 @@ pub struct IndexOptions {
 ```rust
 pub enum Write {
     Insert(bson.Document),
-    UpdateOne { filter: bson.Document, update: bson.Document, upsert: bool },
-    UpdateMany { filter: bson.Document, update: bson.Document, upsert: bool },
-    ReplaceOne { filter: bson.Document, replacement: bson.Document, upsert: bool },
-    DeleteOne { filter: bson.Document },
-    DeleteMany { filter: bson.Document },
+    UpdateOne {
+        filter: bson.Document, update: bson.Document = bson.Document.new(), upsert: bool = false,
+        pipeline: Vec<bson.Document> = [], array_filters: Vec<bson.Document> = [], more: bson.Document = bson.Document.new(),
+    },
+    UpdateMany {
+        filter: bson.Document, update: bson.Document = bson.Document.new(), upsert: bool = false,
+        pipeline: Vec<bson.Document> = [], array_filters: Vec<bson.Document> = [], more: bson.Document = bson.Document.new(),
+    },
+    ReplaceOne { filter: bson.Document, replacement: bson.Document, upsert: bool = false, more: bson.Document = bson.Document.new() },
+    DeleteOne { filter: bson.Document, more: bson.Document = bson.Document.new() },
+    DeleteMany { filter: bson.Document, more: bson.Document = bson.Document.new() },
 }
 ```
 
 One write of a [`Collection.bulk_write`](https://mongo.bloodpkgs.org/reference/collection.html#collection-bulk-write).
 
+An update has either `update`, with operators such as `$set`, or the stages of a `pipeline`.
+`more` takes `collation` and `hint`, and `sort` where only one document changes.
+
 ## BulkOptions
 
 ```rust
-@derive(Copy)
 pub struct BulkOptions {
     /// Stop at the first error. `false` tries every write, in any order.
     pub ordered: bool = true,
+    /// Additional options for all writes: `comment`, `let` and `bypassDocumentValidation`. Each
+    /// reaches the kinds of writes that it can apply to.
+    pub more: bson.Document = bson.Document.new(),
 }
 ```
 

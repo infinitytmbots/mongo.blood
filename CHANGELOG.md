@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.1
+
+For Blood 0.0.30, which refuses the code of 0.3.0. Calls written for 0.3.0 still compile. Two rare things don't: implicit copies of a `BulkOptions`, and patterns that name all fields of a `Write` without `..`.
+
+Every operation on documents now takes [the server's options](docs/read-and-write.md#options-without-a-field):
+
+- `count_documents`, `estimated_document_count`, `distinct`, `insert_one`, `insert_many`, `delete_one` and `delete_many` have an options argument, with keys such as `hint`, `collation`, `comment` and `let` in `more`.
+- `count_documents` has `skip` and `limit`.
+- `insert_many` tries every document with `InsertOptions { ordered: false }`.
+- Updates and replacements also take `comment`, `let` and `bypassDocumentValidation`.
+- In `bulk_write`, each write takes `collation`, `hint` and `sort`, and updates take `array_filters` or a `pipeline`. `BulkOptions` takes `comment`, `let` and `bypassDocumentValidation`. `upsert` is `false` if left out.
+- `WatchOptions` has `batch_size`, and takes `comment` and `collation`.
+- The `comment` of a query also goes with its requests for more results.
+
+Also:
+
+- Updated `bson` to `v0.1.6`, which is for Blood 0.0.30 and reads a `Double` from 2^63 up to 2^64 as a `u64`. If your `package.blood` lists `bson` directly, use the same tag.
+
+Testing and documentation:
+
+- The [MongoDB specifications](specs/README.md) that the tests use are pinned in `specs/config.json`, and `integration.sh specs` prints how much of each one the driver covers. With the new options it passes 70.8% of these tests on MongoDB 8.0, up from 66.6%. Thanks to [@alexbevi](https://github.com/alexbevi).
+
 ## 0.3.0
 
 For Blood 0.0.28. **Breaking:** `mongo.Io` includes `tls.Tls`, which `std.sys.Host` doesn't provide. Every app has to choose a TLS layer in `main` and in its tests.

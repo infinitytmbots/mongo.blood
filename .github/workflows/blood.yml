@@ -1,5 +1,5 @@
-# Looks for new releases of Blood. When the newest no longer accepts the version used here, this moves the repository
-# to it and opens a pull request, which also says if `blood check` refuses the code.
+# Looks for new releases of Blood. When there is one, this moves the repository to it and opens a pull request, which
+# also says if `blood check` refuses the code.
 #
 # It needs "Allow GitHub Actions to create and approve pull requests", in the repository's settings under
 # Actions, General.
