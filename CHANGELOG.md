@@ -24,7 +24,7 @@ Errors:
 
 Fixed, after the first tests on Atlas:
 
-- A server that answered slowly once could be marked as unreachable, which closed its idle connections. Now it is asked again a second later. A primary that hangs is still noticed as fast as before.
+- A server that answered slowly once could be marked as unreachable, which closed its idle connections. Now it is asked a second time first. So a server that hangs is given up on after two seconds without an answer, and not after one.
 - `Client.start_session` failed with `Error.Unsupported` if the connection to the only known server had just broken.
 
 Testing and documentation:

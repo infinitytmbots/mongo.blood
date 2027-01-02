@@ -150,11 +150,3 @@ test "a server in doubt goes before the ones that the last round had no time for
     assert [t.next_check(.Known, 3000, 3000), t.next_check(.Known, 3000, 3000)] == [.Some(at("a")), .Some(at("b"))]
     assert t.next_check(.Known, 3000, 3000) == .None
 }
-
-namespace mongo
-
-test "a server in doubt is asked again after a second, and not after a whole heartbeat" {
-    let now = 100_000 * MS
-    assert now - look_again(now, 10_000) == 9_000 * MS
-    assert look_again(now, 500) == now && look_again(now, 1_000_000) == 1
-}

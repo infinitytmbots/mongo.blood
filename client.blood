@@ -42,10 +42,8 @@ priv const MS: u64 = 1_000_000
 priv const RETRY_CHECK_NS: u64 = 500 * MS
 /// How long an unreachable server is left alone while the others can do the work.
 priv const UNREACHABLE_REST_NS: u64 = 30_000 * MS
-/// How long an operation may be held up to look at the servers again.
+/// How long an operation may be held up to look at the servers again. Twice that if one is in doubt.
 priv const REFRESH_LIMIT_MS: u64 = 1_000
-/// How long a server is in doubt before it is asked again.
-priv const DOUBT_NS: u64 = 1_000 * MS
 /// Idle connections older than this are checked before use, because servers and firewalls close them.
 priv const TRUST_IDLE_NS: u64 = 1_000 * MS
 priv const NO_POOL_LIMIT: u64 = 0x1_0000_0000
@@ -332,13 +330,6 @@ priv fn refresh_servers(c: Client, now: u64, limit: u64) needs { std.sys.Net, st
     if std.sys.Clock.now() < deadline && next_check(c, .Unknown, since(UNREACHABLE_REST_NS, now), now) is .Some(address) { look_at(c, address, deadline) ?? () }
 }
 
-/// When the servers were last looked at, as far as the heartbeat is concerned: a server in doubt isn't
-/// left for a whole one, but asked again after `DOUBT_NS`.
-priv fn look_again(now: u64, heartbeat_ms: u64) -> u64 {
-    let early = std.u64.saturating_sub(std.u64.saturating_mul(heartbeat_ms, MS), DOUBT_NS)
-    std.num.max(since(early, now), 1)
-}
-
 /// Says hello to one server and takes in the answer, or marks it unreachable. A server whose
 /// connections are all busy is left alone: it is plainly there. So is one that had too little time.
 priv fn look_at(c: Client, address: Address, deadline: u64)
@@ -367,7 +358,8 @@ priv fn look_at(c: Client, address: Address, deadline: u64)
             if hurried && e is .Timeout { .. } {
                 let spared = std.sync.Shared.with_mutex(c.state) { mut s =>
                     let doubted = s.topology.cut_short(address)
-                    if doubted { s.looked_ns = look_again(now, c.config.heartbeat_ms) }
+                    // Long ago, so the operation looks again before it goes to a server that may be gone.
+                    if doubted { s.looked_ns = 1 }
                     doubted
                 }
                 if spared { fail e }
