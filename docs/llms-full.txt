@@ -410,7 +410,7 @@ fn count_both(s: mongo.Session) -> (u64, u64) needs { mongo.Io } fails { mongo.E
 
 Use `begin`, `commit` and `abort` for explicit control. A nested `begin` fails and leaves the outer transaction open. If a commit fails with the label `UnknownTransactionCommitResult`, retry `commit` on the same session before starting other work. Replaying the entire sale could decrement stock twice.
 
-Connection errors carry no labels. In your own retry loop, treat `.Network` before the commit like `TransientTransactionError`: abort and start again.
+If an operation or a commit fails with the label `TransientTransactionError`, abort and begin again. A connection that breaks before the commit has this label too. `e.has_label(..)` tells.
 
 ```rust
 fn commit_surely(session: mongo.Session) needs { mongo.Io } fails { mongo.Error } {
@@ -535,6 +535,14 @@ If a batch stops partway through, inspect `Error.Write`. Its `result` counts com
 ## Retries
 
 The driver can retry an eligible read or acknowledged write once. Retrying a sent write requires server support. Multi-document updates and deletes are ineligible. Set `retryReads=false` or `retryWrites=false` to disable the corresponding retries. [Transactions](https://mongo.bloodpkgs.org/transactions.html) have separate retry rules.
+
+In your own retry loop, `e.has_label(..)` says what can be repeated. The labels are those of other MongoDB drivers, also for connection errors:
+
+| Label | What to repeat |
+|---|---|
+| `TransientTransactionError` | The whole transaction |
+| `UnknownTransactionCommitResult` | The commit, in the same session |
+| `RetryableWriteError` | The driver has already repeated this write once. Check `is_outcome_unknown()` before you do it again. |
 
 > Errors from the server can contain data, such as the value of a duplicate key. Don't show them to your users.
 
@@ -1671,12 +1679,12 @@ pub enum Error {
     /// An argument the server would refuse or misread, such as an update without operators.
     Argument(str),
     /// The connection couldn't be opened, or broke. `sent` is true if the command may have reached
-    /// the server, and so may have run.
-    Network { address: str, reason: str, sent: bool },
+    /// the server, and so may have run. For `labels`, see Error.has_label.
+    Network { address: str, reason: str, sent: bool, labels: Vec<str> = [] },
     /// Time ran out. `sent` is true if the command may have reached the server, and so may have run.
     Timeout { doing: str, sent: bool },
     /// No server that can take the operation was found in time.
-    NoServer { reason: str },
+    NoServer { reason: str, labels: Vec<str> = [] },
     /// The commit may have succeeded. Retry commit on the same session before doing other work.
     UnknownCommit(str),
     /// TLS refused the server, or the server refused TLS. Nothing was sent.
@@ -1735,7 +1743,11 @@ Inside a transaction only the commit counts.
 pub fn Error.has_label(e: Error, label: str) -> bool
 ```
 
-True when the driver or server attached `label`, such as `TransientTransactionError`.
+True when the driver or server attached `label`. These say what can be repeated:
+
+- `TransientTransactionError`: the whole transaction, from `begin`.
+- `UnknownTransactionCommitResult`: the commit, in the same session.
+- `RetryableWriteError`: a write that the server can recognize. The driver has done that once already.
 
 ## ServerError
 
@@ -1747,7 +1759,8 @@ pub struct ServerError {
     /// The code's name, such as `Unauthorized`. Empty if the server didn't send it.
     pub name: str,
     pub message: str,
-    /// The server's `errInfo`, or `keyPattern` and `keyValue` for a duplicate key.
+    /// The server's `errInfo`, `keyPattern` and `keyValue` for a duplicate key, or `violations` for an
+    /// index that can't become unique.
     pub details: bson.Document = bson.Document.new(),
     /// Labels such as `TransientTransactionError`.
     pub labels: Vec<str> = [],

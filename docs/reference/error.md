@@ -23,12 +23,12 @@ pub enum Error {
     /// An argument the server would refuse or misread, such as an update without operators.
     Argument(str),
     /// The connection couldn't be opened, or broke. `sent` is true if the command may have reached
-    /// the server, and so may have run.
-    Network { address: str, reason: str, sent: bool },
+    /// the server, and so may have run. For `labels`, see Error.has_label.
+    Network { address: str, reason: str, sent: bool, labels: Vec<str> = [] },
     /// Time ran out. `sent` is true if the command may have reached the server, and so may have run.
     Timeout { doing: str, sent: bool },
     /// No server that can take the operation was found in time.
-    NoServer { reason: str },
+    NoServer { reason: str, labels: Vec<str> = [] },
     /// The commit may have succeeded. Retry commit on the same session before doing other work.
     UnknownCommit(str),
     /// TLS refused the server, or the server refused TLS. Nothing was sent.
@@ -87,7 +87,11 @@ Inside a transaction only the commit counts.
 pub fn Error.has_label(e: Error, label: str) -> bool
 ```
 
-True when the driver or server attached `label`, such as `TransientTransactionError`.
+True when the driver or server attached `label`. These say what can be repeated:
+
+- `TransientTransactionError`: the whole transaction, from `begin`.
+- `UnknownTransactionCommitResult`: the commit, in the same session.
+- `RetryableWriteError`: a write that the server can recognize. The driver has done that once already.
 
 <h2 id="servererror">ServerError</h2>
 
@@ -99,7 +103,8 @@ pub struct ServerError {
     /// The code's name, such as `Unauthorized`. Empty if the server didn't send it.
     pub name: str,
     pub message: str,
-    /// The server's `errInfo`, or `keyPattern` and `keyValue` for a duplicate key.
+    /// The server's `errInfo`, `keyPattern` and `keyValue` for a duplicate key, or `violations` for an
+    /// index that can't become unique.
     pub details: bson.Document = bson.Document.new(),
     /// Labels such as `TransientTransactionError`.
     pub labels: Vec<str> = [],

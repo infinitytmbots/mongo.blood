@@ -1,4 +1,4 @@
-/// Managing databases and collections, and transaction options, on a fake server.
+/// Managing databases and collections, transaction options and error labels, on a fake server.
 namespace mongo.tests
 
 priv fn databases(names: Vec<str>) -> mongo.FakeReply {
@@ -166,6 +166,37 @@ test "a transaction refuses options that can't work" {
         let nearest = mongo.CommandOptions { read_preference: .Some(mongo.ReadPreference { mode: .Nearest }) }
         assert "${failure_of(try db.run_command(bson.doc().with("find", "pets"), nearest))}" == "read preference in a transaction must be primary"
         assert [s.name() for s in fake.sent()] == ["insert", "commitTransaction"]
+    }
+}
+
+test "connection errors carry the labels that say what to repeat" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let (transient, retryable, unknown) = ("TransientTransactionError", "RetryableWriteError", "UnknownTransactionCommitResult")
+        let pets = fake.client().collection("app", "pets")
+        for _ in 0u64..2 { fake.reply("insert", .Disconnect) }
+        let lost = failure_of(try pets.insert_one(bson.doc().with("_id", 1i32)))
+        assert lost.has_label(retryable) && !lost.has_label(transient)
+        for _ in 0u64..2 { fake.reply("find", .Disconnect) }
+        let unread = failure_of(try { pets.find(bson.doc())?.all<bson.Document>()? })
+        assert unread is .Network { .. } && !unread.has_label(retryable) && !unread.has_label(transient)
+        // The driver never repeats this one, so it must not say that it can be.
+        fake.reply("update", .Disconnect)
+        assert !failure_of(try pets.update_many(bson.doc(), bson.doc().with(r"$set", bson.doc().with("a", 1i32)))).has_label(retryable)
+
+        let session = fake.client().start_session()?
+        defer session.close()
+        session.begin()?
+        fake.reply("insert", .Disconnect)
+        let inside = failure_of(try session.collection("app", "pets").insert_one(bson.doc().with("_id", 2i32)))
+        assert inside is .Network { .. } && inside.has_label(transient) && !inside.has_label(retryable)
+        session.abort()
+        session.begin()?
+        session.collection("app", "pets").insert_one(bson.doc().with("_id", 3i32))?
+        for _ in 0u64..2 { fake.reply("commitTransaction", .Disconnect) }
+        let uncertain = failure_of(try session.commit())
+        assert uncertain.has_label(unknown) && uncertain.has_label(retryable) && !uncertain.has_label(transient)
     }
 }
 

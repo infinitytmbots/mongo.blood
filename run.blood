@@ -74,8 +74,18 @@ priv fn call_deadline(timeout_ms: u64) -> u64 needs { std.sys.Clock } { if timeo
 
 /// Runs `call` in `session` if there is one, or else in a server session kept in `own`.
 priv fn run(c: Client, session: Option<view Session>, mut own: Option<ServerSession>, call: Call) -> Answer from {} needs { Io } fails { Error } {
-    let deadline = if session is .Some(s) { operation_deadline(s, call.deadline) } else { call.deadline }
     let number: Option<i64> = .None
+    try { run_tries(c, session, mut own, mut number, call)? } catch { e => {
+        // The server labels its own errors. These are the ones it never saw.
+        if in_transaction(session) && !(call.kind is .End) { fail with_label(e, "TransientTransactionError") }
+        if number is .Some(_) && e is .Network { .. } { fail with_label(e, "RetryableWriteError") }
+        fail e
+    } }
+}
+
+/// `number` is set once the call has one that lets the server recognize a repeated write.
+priv fn run_tries(c: Client, session: Option<view Session>, mut own: Option<ServerSession>, mut number: Option<i64>, call: Call) -> Answer from {} needs { Io } fails { Error } {
+    let deadline = if session is .Some(s) { operation_deadline(s, call.deadline) } else { call.deadline }
     let first: Option<Miss> = .None
     let avoid: Vec<Address> = []
     loop {

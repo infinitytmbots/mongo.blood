@@ -61,7 +61,7 @@ fn count_both(s: mongo.Session) -> (u64, u64) needs { mongo.Io } fails { mongo.E
 
 Use `begin`, `commit` and `abort` for explicit control. A nested `begin` fails and leaves the outer transaction open. If a commit fails with the label `UnknownTransactionCommitResult`, retry `commit` on the same session before starting other work. Replaying the entire sale could decrement stock twice.
 
-Connection errors carry no labels. In your own retry loop, treat `.Network` before the commit like `TransientTransactionError`: abort and start again.
+If an operation or a commit fails with the label `TransientTransactionError`, abort and begin again. A connection that breaks before the commit has this label too. `e.has_label(..)` tells.
 
 ```rust
 fn commit_surely(session: mongo.Session) needs { mongo.Io } fails { mongo.Error } {
