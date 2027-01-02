@@ -27,6 +27,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Test the Blood updater
+        if: ${{ !matrix.mongo }}
+        run: bash .github/scripts/test_blood_update.sh
       # specs/upstream is not in the repository; fetch the revision config.json declares.
       - run: python3 .github/scripts/sync_specs.py --ensure
       - run: python3 .github/scripts/sync_specs.py --check
