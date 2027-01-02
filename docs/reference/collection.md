@@ -206,6 +206,34 @@ The collection's indexes, as the server describes them.
 pub fn Collection.drop_index(c: Collection, name: str) needs { Io } fails { Error }
 ```
 
+<h2 id="collection-drop-all-indexes">Collection.drop_all_indexes</h2>
+
+```rust
+pub fn Collection.drop_all_indexes(c: Collection) needs { Io } fails { Error }
+```
+
+Drops every index but the one on `_id`, which MongoDB always keeps.
+
+<h2 id="collection-rename">Collection.rename</h2>
+
+```rust
+pub fn Collection.rename(c: Collection, to: str, drop_target: bool = false) needs { Io } fails { Error }
+```
+
+Renames the collection within its database. `drop_target` replaces a collection that already
+has the new name, and without it that is an error.
+
+This `Collection` keeps the old name. Get another one from the database for the new name.
+
+<h2 id="collection-modify">Collection.modify</h2>
+
+```rust
+pub fn Collection.modify(c: Collection, changes: bson.Document) needs { Io } fails { Error }
+```
+
+Changes settings of the collection or view, such as `validator`, `expireAfterSeconds` or
+`index`, as MongoDB's `collMod` command names them.
+
 <h2 id="collection-drop">Collection.drop</h2>
 
 ```rust

@@ -165,7 +165,7 @@ priv fn set(mut body: bson.Document, key: str, value: bson.Document) { if !value
 /// Only command-specific options may come from a caller's extra document. The command,
 /// session, filter, write cardinality and retry decision must always agree.
 @derive(Copy)
-priv enum ExtraFor { Find, Aggregate, Count, EstimatedCount, Insert, Update, UpdateStatement, Delete, DeleteStatement, Bulk, Modify, Index, Create, Watch }
+priv enum ExtraFor { Find, Aggregate, Count, EstimatedCount, Insert, Update, UpdateStatement, Delete, DeleteStatement, Bulk, Modify, Index, Create, CollMod, ListDatabases, ListCollections, Watch }
 
 priv fn add_more(mut body: bson.Document, more: bson.Document, target: ExtraFor) fails { Error } {
     for e in more.entries() {
@@ -191,6 +191,11 @@ priv fn add_more(mut body: bson.Document, more: bson.Document, target: ExtraFor)
                 || key == "validationAction" || key == "collation" || key == "timeseries" || key == "expireAfterSeconds"
                 || key == "clusteredIndex" || key == "changeStreamPreAndPostImages" || key == "indexOptionDefaults"
                 || key == "storageEngine" || key == "viewOn" || key == "pipeline" || key == "comment",
+            .CollMod => key == "validator" || key == "validationLevel" || key == "validationAction" || key == "index"
+                || key == "expireAfterSeconds" || key == "timeseries" || key == "changeStreamPreAndPostImages"
+                || key == "cappedSize" || key == "cappedMax" || key == "viewOn" || key == "pipeline" || key == "dryRun" || key == "comment",
+            .ListDatabases => key == "authorizedDatabases" || key == "comment",
+            .ListCollections => key == "authorizedCollections" || key == "comment",
             .Watch => key == "startAfter" || key == "startAtOperationTime" || key == "fullDocumentBeforeChange" || key == "showExpandedEvents" || key == "fullDocument"
                 || key == "comment" || key == "collation",
         }
@@ -224,6 +229,7 @@ priv fn split_more(more: bson.Document, kind: WriteKind) -> (bson.Document, bson
 /// A call that reads, with the collection's read preference and read concern.
 priv fn read_call(c: Collection, move body: bson.Document) -> Call from {} needs { std.sys.Clock } fails { Error } {
     internal.command.check_names(c.database, c.name)?
+    check_transaction_read(c.session)?
     let level = c.options.read_concern ?? c.client.config.read_concern
     if !level.is_empty() { body.insert("readConcern", bson.doc().with("level", level)) }
     let need: internal.topology.Need = if in_transaction(c.session) { .Write } else { .Read(c.read_preference()) }
@@ -288,9 +294,15 @@ pub fn Collection.distinct<T: bson.Decode>(c: Collection, field: str, filter: bs
 
 /// Runs an aggregation pipeline.
 pub fn Collection.aggregate(c: Collection, pipeline: Vec<bson.Document>, options: AggregateOptions = AggregateOptions {}) -> Cursor from { c } needs { Io } fails { Error } {
+    let call = pipeline_call(c, .Str(c.name.clone()), pipeline, options)?
+    query(c.client, c.session, move call, c.name, c.timeout_ms(), options.batch_size)?
+}
+
+/// The `aggregate` command for `target`: a collection's name, or 1 for the whole database.
+priv fn pipeline_call(c: Collection, move target: bson.Value, pipeline: Vec<bson.Document>, options: AggregateOptions) -> Call from {} needs { std.sys.Clock } fails { Error } {
     let batch = bson.doc()
     if options.batch_size > 0 { batch.insert("batchSize", options.batch_size) }
-    let body = bson.doc().with("aggregate", c.name).with("pipeline", pipeline).with("cursor", batch)
+    let body = bson.doc().with_value("aggregate", move target).with("pipeline", pipeline).with("cursor", batch)
     add_more(mut body, options.more, .Aggregate)?
     let call = read_call(c, move body)?
     // These stages write, so they need the primary and must not run twice.
@@ -303,7 +315,7 @@ pub fn Collection.aggregate(c: Collection, pipeline: Vec<bson.Document>, options
             c.confirm(mut call.body)
         }
     }
-    query(c.client, c.session, move call, c.name, c.timeout_ms(), options.batch_size)?
+    call
 }
 
 // Writing
@@ -737,8 +749,34 @@ pub fn Collection.list_indexes(c: Collection) -> Vec<bson.Document> from {} need
 }
 
 pub fn Collection.drop_index(c: Collection, name: str) needs { Io } fails { Error } {
-    if name == "*" { fail .Argument("this would drop every index: use run_command if you mean that") }
+    if name == "*" { fail .Argument("this would drop every index: use drop_all_indexes if you mean that") }
     c.manage_collection(bson.doc().with("dropIndexes", c.name).with("index", name))?
+}
+
+/// Drops every index but the one on `_id`, which MongoDB always keeps.
+pub fn Collection.drop_all_indexes(c: Collection) needs { Io } fails { Error } {
+    c.manage_collection(bson.doc().with("dropIndexes", c.name).with("index", "*"))?
+}
+
+/// Renames the collection within its database. `drop_target` replaces a collection that already
+/// has the new name, and without it that is an error.
+///
+/// This `Collection` keeps the old name. Get another one from the database for the new name.
+pub fn Collection.rename(c: Collection, to: str, drop_target: bool = false) needs { Io } fails { Error } {
+    internal.command.check_names(c.database, c.name)?
+    internal.command.check_names(c.database, to)?
+    let body = bson.doc().with("renameCollection", "${c.database}.${c.name}").with("to", "${c.database}.${to}")
+    if drop_target { body.insert("dropTarget", true) }
+    manage(c.client, c.session, "admin", c.write_concern(), c.timeout_ms(), move body)?
+}
+
+/// Changes settings of the collection or view, such as `validator`, `expireAfterSeconds` or
+/// `index`, as MongoDB's `collMod` command names them.
+pub fn Collection.modify(c: Collection, changes: bson.Document) needs { Io } fails { Error } {
+    if changes.is_empty() { fail .Argument("there is nothing to change") }
+    let body = bson.doc().with("collMod", c.name)
+    add_more(mut body, changes, .CollMod)?
+    c.manage_collection(move body)?
 }
 
 /// Deletes the collection with its documents and indexes. Does nothing if there is no such collection.

@@ -44,6 +44,9 @@ The fake provides a `Client` that runs the driver’s cursor, retry, transaction
 | `update_one`, `update_many`, `replace_one` | `update` | `.Document(bson.doc().with("n", 1i32).with("nModified", 1i32))` |
 | `delete_one`, `delete_many` | `delete` | `.Document(bson.doc().with("n", 1i32))` |
 | `find_one_and_*` | `findAndModify` | `.Document(bson.doc().with("value", found))` |
+| `list_databases`, `database_names` | `listDatabases` | `.Document(bson.doc().with("databases", found))` |
+| `list_collections`, `collection_names` | `listCollections` | `.Documents([bson.doc().with("name", "books")])` |
+| `rename`, `modify`, `drop_index`, `drop_all_indexes` | `renameCollection`, `collMod`, `dropIndexes` | `.Document(bson.doc())` |
 | later events of a change stream | `getMore` | `.Documents([..])` |
 
 By default inserts succeed, transactions commit and change streams wait without events. For ordinary cursors, script each `getMore` reply. A missing reply fails with an error that names the command.

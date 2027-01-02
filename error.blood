@@ -11,12 +11,12 @@ pub enum Error {
     /// An argument the server would refuse or misread, such as an update without operators.
     Argument(str),
     /// The connection couldn't be opened, or broke. `sent` is true if the command may have reached
-    /// the server, and so may have run.
-    Network { address: str, reason: str, sent: bool },
+    /// the server, and so may have run. For `labels`, see [[Error.has_label]].
+    Network { address: str, reason: str, sent: bool, labels: Vec<str> = [] },
     /// Time ran out. `sent` is true if the command may have reached the server, and so may have run.
     Timeout { doing: str, sent: bool },
     /// No server that can take the operation was found in time.
-    NoServer { reason: str },
+    NoServer { reason: str, labels: Vec<str> = [] },
     /// The commit may have succeeded. Retry commit on the same session before doing other work.
     UnknownCommit(str),
     /// TLS refused the server, or the server refused TLS. Nothing was sent.
@@ -45,7 +45,8 @@ pub struct ServerError {
     /// The code's name, such as `Unauthorized`. Empty if the server didn't send it.
     pub name: str,
     pub message: str,
-    /// The server's `errInfo`, or `keyPattern` and `keyValue` for a duplicate key.
+    /// The server's `errInfo`, `keyPattern` and `keyValue` for a duplicate key, or `violations` for an
+    /// index that can't become unique.
     pub details: bson.Document = bson.Document.new(),
     /// Labels such as `TransientTransactionError`.
     pub labels: Vec<str> = [],
@@ -151,7 +152,7 @@ priv fn was_interrupted(code: i32) -> bool {
 /// Notes that the command had left when `e` happened.
 priv fn after_sending(move e: Error) -> Error {
     match move e {
-        .Network { address, reason, .. } => .Network { address, reason, sent: true },
+        .Network { address, reason, labels, .. } => .Network { address, reason, sent: true, labels },
         .Timeout { doing, .. } => .Timeout { doing, sent: true },
         // `Tls` stands for a server that was refused before anything was sent.
         .Tls { address, reason } => .Network { address, reason: "TLS failed: ${reason}", sent: true },
@@ -159,10 +160,24 @@ priv fn after_sending(move e: Error) -> Error {
     }
 }
 
-/// True when the driver or server attached `label`, such as `TransientTransactionError`.
+/// Adds `label` to an error that the server had no part in.
+priv fn with_label(move e: Error, label: str) -> Error {
+    match move e {
+        .Network { address, reason, sent, labels } => { labels.push(label.clone()); .Network { address, reason, sent, labels } },
+        .NoServer { reason, labels } => { labels.push(label.clone()); .NoServer { reason, labels } },
+        other => other,
+    }
+}
+
+/// True when the driver or server attached `label`. These say what can be repeated:
+///
+/// - `TransientTransactionError`: the whole transaction, from `begin`.
+/// - `UnknownTransactionCommitResult`: the commit, in the same session.
+/// - `RetryableWriteError`: a write that the driver repeats once by itself, if there is a server and time left for it.
 pub fn Error.has_label(e: Error, label: str) -> bool {
     match e {
-        .UnknownCommit(_) => label == "UnknownTransactionCommitResult",
+        .UnknownCommit(_) => label == "UnknownTransactionCommitResult" || label == "RetryableWriteError",
+        .Network { labels, .. } | .NoServer { labels, .. } => labels.contains(label),
         .Server(s) => s.labels.contains(label),
         .Write(w) => w.labels.contains(label) || (if w.concern is .Some(c) { c.labels.contains(label) } else { false })
             || (if w.interrupted is .Some(inner) { inner.has_label(label) } else { false }),

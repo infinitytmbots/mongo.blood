@@ -10,9 +10,9 @@ Everything in one file: https://mongo.bloodpkgs.org/llms-full.txt
 
 - [Get started](https://mongo.bloodpkgs.org/): Install the MongoDB driver for the Blood programming language, connect to a server, and insert and find your first document.
 - [Connect](https://mongo.bloodpkgs.org/connect.html): Connect Blood to MongoDB: connection strings, TLS, connection pooling, time limits, compression and every supported option.
-- [Read and write](https://mongo.bloodpkgs.org/read-and-write.html): Find, insert, update, upsert, bulk write, aggregate and index MongoDB documents from Blood, with your own structs.
+- [Read and write](https://mongo.bloodpkgs.org/read-and-write.html): Find, insert, update, upsert, bulk write, aggregate and index MongoDB documents from Blood, and manage databases and collections.
 - [Transactions](https://mongo.bloodpkgs.org/transactions.html): Run a MongoDB transaction in Blood and distinguish a retry of the whole transaction from a retry of its commit.
-- [Change streams](https://mongo.bloodpkgs.org/change-streams.html): Watch a MongoDB collection or database for live changes in Blood, filter events, and resume after a restart.
+- [Change streams](https://mongo.bloodpkgs.org/change-streams.html): Watch a MongoDB collection, database or cluster for live changes in Blood, filter events, and resume after a restart.
 - [Errors](https://mongo.bloodpkgs.org/errors.html): What each mongo.Error means in Blood, how to spot duplicate keys, and which MongoDB operations are retried.
 - [Testing](https://mongo.bloodpkgs.org/testing.html): Test Blood code that uses MongoDB without a server: script replies with mongo.Fake, check what was sent, and simulate lost connections.
 - [Security and limits](https://mongo.bloodpkgs.org/security-and-limits.html): MongoDB versions tested with Blood, TLS and login requirements, and unsupported driver features.
@@ -20,12 +20,12 @@ Everything in one file: https://mongo.bloodpkgs.org/llms-full.txt
 ## Reference
 
 - [Reference](https://mongo.bloodpkgs.org/reference/): Every public function and type of mongo for the Blood programming language.
-- [ChangeStream](https://mongo.bloodpkgs.org/reference/changestream.html): mongo.ChangeStream in Blood: changes to a collection or database, as documents in MongoDB's change event format.
+- [ChangeStream](https://mongo.bloodpkgs.org/reference/changestream.html): mongo.ChangeStream in Blood: changes to a collection, a database or the whole cluster, as documents in MongoDB's change event format.
 - [Client](https://mongo.bloodpkgs.org/reference/client.html): mongo.Client in Blood: connections to a MongoDB server, replica set or sharded cluster.
 - [Collection](https://mongo.bloodpkgs.org/reference/collection.html): mongo.Collection in Blood: a collection of documents.
 - [Config](https://mongo.bloodpkgs.org/reference/config.html): mongo.Config in Blood: everything a Client can be told.
 - [Cursor](https://mongo.bloodpkgs.org/reference/cursor.html): mongo.Cursor in Blood: the documents a query found, fetched a batch at a time.
-- [Database](https://mongo.bloodpkgs.org/reference/database.html): Reference for mongo in Blood: Database.collection, Database.create_collection, Database.run_command, Database.collection_names, Database.drop, Database.watch.
+- [Database](https://mongo.bloodpkgs.org/reference/database.html): Reference for mongo in Blood: Database.collection, Database.create_collection, Database.run_command, Database.run_cursor_command, Database.aggregate, Database.list_collections.
 - [Error](https://mongo.bloodpkgs.org/reference/error.html): mongo.Error in Blood: every failure in this package.
 - [Fake](https://mongo.bloodpkgs.org/reference/fake.html): mongo.Fake in Blood: a server that answers what you tell it to, and remembers what it was asked.
 - [Session](https://mongo.bloodpkgs.org/reference/session.html): mongo.Session in Blood: operations that see each other's effects, and that can form a transaction.

@@ -1,5 +1,6 @@
 # Looks for new releases of Blood. When there is one, this moves the repository to it and opens a pull request, which
-# also says if `blood check` refuses the code.
+# also says if `blood check` refuses the code. If nothing but Blood has changed, the pull request adds a new
+# version of this package too, and merging it makes the release.
 #
 # It needs "Allow GitHub Actions to create and approve pull requests", in the repository's settings under
 # Actions, General.
@@ -20,9 +21,11 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     outputs:
       pin: ${{ steps.versions.outputs.pin }}
       newest: ${{ steps.versions.outputs.newest }}
+      retry: ${{ steps.versions.outputs.retry }}
       tests: ${{ steps.check.outcome }}
     env:
       PROJECTS: "."
@@ -58,6 +61,13 @@ jobs:
         if: steps.versions.outputs.newest != ''
         continue-on-error: true # The pull request then says so.
         run: bash .github/scripts/blood_update.sh check
+      - name: Add a new version
+        if: steps.versions.outputs.newest != '' && steps.check.outcome == 'success'
+        continue-on-error: true # The pull request then leaves the release to a person.
+        env:
+          PIN: ${{ steps.versions.outputs.pin }}
+          NEWEST: ${{ steps.versions.outputs.newest }}
+        run: bash .github/scripts/blood_update.sh release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.versions.outputs.newest != ''
         with:
@@ -67,7 +77,7 @@ jobs:
           retention-days: 7
   propose:
     needs: update
-    if: needs.update.outputs.newest != ''
+    if: needs.update.outputs.newest != '' || needs.update.outputs.retry != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -79,13 +89,21 @@ jobs:
         with:
           ref: main
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.update.outputs.newest != ''
         with:
           name: update
           path: ${{ runner.temp }}/update
       - name: Open the pull request
+        if: needs.update.outputs.newest != ''
         env:
           GH_TOKEN: ${{ github.token }}
           PIN: ${{ needs.update.outputs.pin }}
           NEWEST: ${{ needs.update.outputs.newest }}
           TESTS: ${{ needs.update.outputs.tests }}
         run: bash .github/scripts/blood_update.sh propose
+      - name: Retry a missing CI dispatch
+        if: needs.update.outputs.retry != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEWEST: ${{ needs.update.outputs.retry }}
+        run: bash .github/scripts/blood_update.sh retry

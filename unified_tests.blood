@@ -331,8 +331,7 @@ priv fn on_collection(c: mongo.Collection, name: str, mut a: Arguments) -> Resul
             try { .Ok(bson.value(c.find_one<bson.Document>(filter, options)?)) } catch { e => .Err(e) }
         },
         "aggregate" => {
-            let pipeline = a.read<Vec<bson.Document>>("pipeline")? ?? []
-            let options = mongo.AggregateOptions { batch_size: a.read<u32>("batchSize")? ?? 0, more: a.more(FOR_AGGREGATE) }
+            let (pipeline, options) = aggregation(mut a)?
             a.finish()?
             try { .Ok(listed(c.aggregate(pipeline, options)?.all<bson.Document>()?)) } catch { e => .Err(e) }
         },
@@ -428,6 +427,15 @@ priv fn on_collection(c: mongo.Collection, name: str, mut a: Arguments) -> Resul
             a.finish()?
             try { c.drop_index(index)?; .Ok(.Null) } catch { e => .Err(e) }
         },
+        "dropIndexes" => {
+            a.finish()?
+            try { c.drop_all_indexes()?; .Ok(.Null) } catch { e => .Err(e) }
+        },
+        "rename" => {
+            let (to, drop_target) = (a.read<str>("to")? ?? "", a.read<bool>("dropTarget")? ?? false)
+            a.finish()?
+            try { c.rename(to, drop_target)?; .Ok(.Null) } catch { e => .Err(e) }
+        },
         "listIndexes" | "listIndexNames" => {
             a.finish()?
             try { .Ok(listed(c.list_indexes()?)) } catch { e => .Err(e) }
@@ -441,6 +449,39 @@ priv fn is_unacknowledged(c: mongo.Collection) -> bool { (c.options.write_concer
 /// The driver refuses unacknowledged writes other than inserts and bulk writes.
 priv fn needs_answers(c: mongo.Collection) fails { Skip } {
     if is_unacknowledged(c) { fail Skip { why: "unacknowledged updates and deletes" } }
+}
+
+priv fn aggregation(mut a: Arguments) -> (Vec<bson.Document>, mongo.AggregateOptions) fails { Skip } {
+    (a.read<Vec<bson.Document>>("pipeline")? ?? [], mongo.AggregateOptions { batch_size: a.read<u32>("batchSize")? ?? 0, more: a.more(FOR_AGGREGATE) })
+}
+
+priv fn list_options(mut a: Arguments) -> mongo.ListOptions fails { Skip } {
+    mongo.ListOptions { filter: a.document("filter")?, more: a.more(["comment", "authorizedDatabases", "authorizedCollections"]) }
+}
+
+priv fn read_preference_of(mut a: Arguments) -> Option<mongo.ReadPreference> fails { Skip } {
+    let .Some(d) = a.read<bson.Document>("readPreference")? else { return .None }
+    .Some(mongo.ReadPreference { mode: read_mode(text(d, "mode")) })
+}
+
+/// The options of a transaction, from the arguments of an operation or the options of a session.
+priv fn transaction_options(mut a: Arguments) -> mongo.TransactionOptions fails { Skip } {
+    let level: Option<str> = if a.read<bson.Document>("readConcern")? is .Some(d) { .Some(text(d, "level")) } else { .None }
+    let concern: Option<mongo.WriteConcern> = if a.read<bson.Document>("writeConcern")? is .Some(d) { .Some(write_concern_of(d)?) } else { .None }
+    mongo.TransactionOptions {
+        read_concern: level, write_concern: concern, read_preference: read_preference_of(mut a)?, commit_timeout_ms: a.read<u64>("maxCommitTimeMS")? ?? 0,
+    }
+}
+
+/// The options of a session, or `Skip` if it has one that the driver lacks.
+priv fn session_options(given: bson.Document) -> mongo.SessionOptions fails { Skip } {
+    let a = Arguments { given: given.clone(), used: [] }
+    if a.read<bool>("causalConsistency")? == .Some(false) { fail Skip { why: "sessions without causal consistency" } }
+    let of_transactions = Arguments { given: a.document("defaultTransactionOptions")?, used: [] }
+    let transaction = transaction_options(mut of_transactions)?
+    of_transactions.finish()?
+    a.finish()?
+    mongo.SessionOptions { transaction }
 }
 
 priv fn find_options(mut a: Arguments) -> mongo.FindOptions fails { Skip } {
@@ -463,8 +504,28 @@ priv fn on_database(d: mongo.Database, name: str, mut a: Arguments) -> Result<bs
         "runCommand" => {
             let command = a.document("command")?
             let _ = a.take("commandName")
+            let options = mongo.CommandOptions { read_preference: read_preference_of(mut a)? }
             a.finish()?
-            try { .Ok(.Document(d.run_command(command)?)) } catch { e => .Err(e) }
+            try { .Ok(.Document(d.run_command(command, options)?)) } catch { e => .Err(e) }
+        },
+        // The second one keeps the cursor, and its only test for replica sets expects that there is none.
+        "runCursorCommand" | "createCommandCursor" => {
+            let command = a.document("command")?
+            let _ = a.take("commandName")
+            let options = mongo.CursorCommandOptions { read_preference: read_preference_of(mut a)?, batch_size: a.read<u32>("batchSize")? ?? 0, comment: a.take("comment") }
+            a.finish()?
+            try { .Ok(listed(d.run_cursor_command(command, options)?.all<bson.Document>()?)) } catch { e => .Err(e) }
+        },
+        "aggregate" => {
+            let (pipeline, options) = aggregation(mut a)?
+            a.finish()?
+            try { .Ok(listed(d.aggregate(pipeline, options)?.all<bson.Document>()?)) } catch { e => .Err(e) }
+        },
+        "modifyCollection" => {
+            let collection = a.read<str>("collection")? ?? ""
+            let changes = a.more(["index", "changeStreamPreAndPostImages", "validator"])
+            a.finish()?
+            try { d.collection(collection).modify(changes)?; .Ok(.Null) } catch { e => .Err(e) }
         },
         "createCollection" => {
             let collection = a.read<str>("collection")? ?? ""
@@ -477,9 +538,16 @@ priv fn on_database(d: mongo.Database, name: str, mut a: Arguments) -> Result<bs
             a.finish()?
             try { d.collection(collection).drop()?; .Ok(.Null) } catch { e => .Err(e) }
         },
-        "listCollectionNames" => {
+        // Drivers can offer the details as documents, as objects, or both.
+        "listCollections" | "listCollectionObjects" => {
+            let options = list_options(mut a)?
             a.finish()?
-            try { .Ok(bson.array(d.collection_names()?)) } catch { e => .Err(e) }
+            try { .Ok(listed(d.list_collections(options)?)) } catch { e => .Err(e) }
+        },
+        "listCollectionNames" => {
+            let options = list_options(mut a)?
+            a.finish()?
+            try { .Ok(bson.array(d.collection_names(options)?)) } catch { e => .Err(e) }
         },
         _ => fail Skip { why: "database operation ${name}" },
     }
@@ -487,9 +555,15 @@ priv fn on_database(d: mongo.Database, name: str, mut a: Arguments) -> Result<bs
 
 priv fn on_client(c: mongo.Client, name: str, mut a: Arguments) -> Result<bson.Value, mongo.Error> needs { mongo.Io } fails { Skip } {
     match name {
-        "listDatabaseNames" => {
+        "listDatabases" | "listDatabaseObjects" => {
+            let options = list_options(mut a)?
             a.finish()?
-            try { .Ok(bson.array(c.database_names()?)) } catch { e => .Err(e) }
+            try { .Ok(listed(c.list_databases(options)?)) } catch { e => .Err(e) }
+        },
+        "listDatabaseNames" => {
+            let options = list_options(mut a)?
+            a.finish()?
+            try { .Ok(bson.array(c.database_names(options)?)) } catch { e => .Err(e) }
         },
         "dropDatabase" => {
             let database = a.read<str>("database")? ?? ""
@@ -505,8 +579,9 @@ priv fn on_session(s: Stage, n: NamedSession, name: str, mut a: Arguments, ids: 
     let session: view mongo.Session = n.session
     match name {
         "startTransaction" => {
+            let options = transaction_options(mut a)?
             a.finish()?
-            try { session.begin()?; .Ok(.Null) } catch { e => .Err(e) }
+            try { session.begin(options)?; .Ok(.Null) } catch { e => .Err(e) }
         },
         "commitTransaction" => {
             a.finish()?
@@ -519,8 +594,9 @@ priv fn on_session(s: Stage, n: NamedSession, name: str, mut a: Arguments, ids: 
         },
         "withTransaction" => {
             let steps = a.read<Vec<bson.Document>>("callback")? ?? []
+            let options = transaction_options(mut a)?
             a.finish()?
-            try { session.with_transaction { _s => callback(s, n.owner, steps, ids)? }?; .Ok(.Null) } catch {
+            try { session.with_transaction(options) { _s => callback(s, n.owner, steps, ids)? }?; .Ok(.Null) } catch {
                 Skip { why } => fail Skip { why },
                 Wrong { what } => fail Wrong { what },
                 e => .Err(e),
@@ -648,7 +724,7 @@ priv fn judge(operation: bson.Document, done: Result<bson.Value, mongo.Error>, i
 
 /// Documents from a cursor may have extra fields. The values of `distinct` may not.
 priv fn result_mismatch(name: str, wanted: bson.Value, got: bson.Value, ids: [(str, bson.Value)]) -> str {
-    let of_cursor = name == "find" || name == "aggregate" || name == "listIndexes"
+    let of_cursor = name == "find" || name == "aggregate" || name == "runCursorCommand" || name.starts_with("list")
     if of_cursor && wanted is .Array(all) && got is .Array(found) {
         if all.len() != found.len() { return "${found.len()} documents instead of ${all.len()}" }
         for i in 0..all.len() {
@@ -679,7 +755,7 @@ priv fn reply_of(e: mongo.Error) -> bson.Document {
         out.push("code", s.code)
         out.push("codeName", s.name)
         out.push("errmsg", s.message)
-        if s.details.contains("keyPattern") { add_all(mut out, s.details) } else if !s.details.is_empty() { out.push("errInfo", s.details) }
+        if s.details.contains("keyPattern") || s.details.contains("violations") { add_all(mut out, s.details) } else if !s.details.is_empty() { out.push("errInfo", s.details) }
     } else if e is .Write(w) && !w.errors.is_empty() {
         out.push("code", w.errors[0].code)
         out.push("errmsg", w.errors[0].message)
@@ -833,10 +909,9 @@ priv fn run_test(runner: mongo.Client, url: str, file: bson.Document, case: bson
     let sessions: Vec<NamedSession> = []
     defer { for s in move sessions { let NamedSession { session, .. } = move s; session.close() } }
     for s in entities(file, case, "session") {
-        let own = part(s, "sessionOptions")
-        if own.len() > 1 || (!own.is_empty() && own.get_view("causalConsistency") is .None) || own.get_view("causalConsistency") is .Some(.Bool(false)) { continue }
+        let .Ok(options) = (try session_options(part(s, "sessionOptions"))) else { continue }
         let .Ok(client) = (try client_named(clients, text(s, "client"))) else { continue }
-        let session = client.start_session()?
+        let session = client.start_session(options)?
         let lsid = lsid_of(session)
         sessions.push(NamedSession { id: text(s, "id"), owner: text(s, "client"), session, lsid })
     }
@@ -861,7 +936,7 @@ priv fn run_operations(
     for o in operations {
         let name = text(o, "name")
         if name == "createChangeStream" {
-            let made: Result<bson.Value, mongo.Error> = try { streams.push(open_stream(databases, collections, o)?); .Ok(.Null) } catch {
+            let made: Result<bson.Value, mongo.Error> = try { streams.push(open_stream(clients, databases, collections, o)?); .Ok(.Null) } catch {
                 Skip { why } => fail Skip { why },
                 e => .Err(e),
             }
@@ -886,7 +961,7 @@ priv fn run_operations(
 
 priv const FOR_WATCH: [str; 5] = ["fullDocument", "fullDocumentBeforeChange", "showExpandedEvents", "comment", "collation"]
 
-priv fn open_stream(databases: [NamedDatabase], collections: [NamedCollection], o: bson.Document) -> NamedStream from { databases, collections } needs { mongo.Io, Wire } fails { Skip, mongo.Error } {
+priv fn open_stream(clients: [NamedClient], databases: [NamedDatabase], collections: [NamedCollection], o: bson.Document) -> NamedStream from { clients, databases, collections } needs { mongo.Io, Wire } fails { Skip, mongo.Error } {
     let (a, object) = (arguments_of(o), text(o, "object"))
     let pipeline = a.read<Vec<bson.Document>>("pipeline")? ?? []
     let options = mongo.WatchOptions { batch_size: a.read<u32>("batchSize")? ?? 0, more: a.more(FOR_WATCH) }
@@ -904,7 +979,13 @@ priv fn open_stream(databases: [NamedDatabase], collections: [NamedCollection], 
         defer Wire.watch("")
         return NamedStream { id, owner: databases[i].owner.clone(), stream: databases[i].database.watch(pipeline, options)? }
     }
-    fail Skip { why: "a change stream of the whole cluster" }
+    for i in 0..clients.len() {
+        if clients[i].id != object { continue }
+        Wire.watch(clients[i].id)
+        defer Wire.watch("")
+        return NamedStream { id, owner: clients[i].id.clone(), stream: clients[i].client.watch(pipeline, options)? }
+    }
+    fail Skip { why: "an entity such as ${object}" }
 }
 
 priv fn next_change(id: str, mut streams: Vec<NamedStream>) -> Result<bson.Value, mongo.Error> needs { mongo.Io, Wire } fails { Skip, Wrong } {

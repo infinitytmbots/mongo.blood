@@ -1,21 +1,8 @@
 # Roadmap
 
-What the driver still lacks, in the order it is planned. The numbers are tests of [MongoDB's specifications](specs/README.md) on MongoDB 8.0. Version 0.3.1 passes 1,458 of 2,060 (70.8%), skips 562 and deliberately differs in 40. Another 20 rows of the compatibility table have no test runner yet.
+What the driver still lacks, in the order it is planned. The numbers are tests of [MongoDB's specifications](specs/README.md) on MongoDB 8.0. Version 0.4.0 passes 1,640 of 2,060 (79.6%), skips 396 and deliberately differs in 24. Another 20 rows of the compatibility table have no test runner yet.
 
 Plans can change. Each release also updates the documentation, the [skill](skills/mongo-blood/SKILL.md) and the tests, and turns on the specification tests of what it adds.
-
-## 0.4: the whole everyday API
-
-Nobody should need `run_command` for ordinary work. The options that operations on documents lacked came with 0.3.1.
-
-| Missing today | Skipped tests |
-|---|---:|
-| List databases and collections with their details, rename and modify collections, drop all indexes | about 80 |
-| Transaction options: read concern, write concern, read preference and commit time limit | about 50 |
-| Watch a whole cluster, aggregate on a database, cursors from any command | about 30 |
-| Error labels on connection errors, as other drivers have them | differs today |
-
-It also needs a first run against Atlas, where many apps would use the driver. What that finds goes before the features.
 
 ## 0.5: see what it does, and keep it steady
 

@@ -85,8 +85,9 @@ test "only lines with a name server's address count in resolv.conf" {
 
 namespace mongo
 
-priv const EVERY_TARGET: [ExtraFor; 14] = [
-    .Find, .Aggregate, .Count, .EstimatedCount, .Insert, .Update, .UpdateStatement, .Delete, .DeleteStatement, .Bulk, .Modify, .Index, .Create, .Watch,
+priv const EVERY_TARGET: [ExtraFor; 17] = [
+    .Find, .Aggregate, .Count, .EstimatedCount, .Insert, .Update, .UpdateStatement, .Delete, .DeleteStatement, .Bulk, .Modify, .Index, .Create,
+    .CollMod, .ListDatabases, .ListCollections, .Watch,
 ]
 
 priv fn extras_of(target: ExtraFor) -> Vec<str> {
@@ -110,6 +111,12 @@ priv fn extras_of(target: ExtraFor) -> Vec<str> {
             "capped", "size", "max", "validator", "validationLevel", "validationAction", "collation", "timeseries", "expireAfterSeconds", "clusteredIndex",
             "changeStreamPreAndPostImages", "indexOptionDefaults", "storageEngine", "viewOn", "pipeline", "comment",
         ],
+        .CollMod => [
+            "validator", "validationLevel", "validationAction", "index", "expireAfterSeconds", "timeseries", "changeStreamPreAndPostImages", "cappedSize",
+            "cappedMax", "viewOn", "pipeline", "dryRun", "comment",
+        ],
+        .ListDatabases => ["authorizedDatabases", "comment"],
+        .ListCollections => ["authorizedCollections", "comment"],
         .Watch => ["startAfter", "startAtOperationTime", "fullDocumentBeforeChange", "showExpandedEvents", "fullDocument", "comment", "collation"],
     }
 }
@@ -199,5 +206,41 @@ test "a frozen server is given the connect timeout to answer, or 10 seconds if t
             let took = since(start, std.sys.Clock.now()) / MS
             assert took >= least && took < most
         }
+    }
+}
+
+/// Answers the first connection's hello and ping, and nothing after that. Returns once the client is gone.
+priv fn freeze_after_ping(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError, Error } {
+    let server = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move server)
+    let asked = std.bytes.Bytes.new()
+    for id in 1u32..3 {
+        if std.sys.Net.recv_upto(server, mut asked, 65_536)? == 0 { return }
+        std.sys.Net.send(server, reply_bytes(id, hello_reply())?)?
+    }
+    while std.sys.Net.recv_upto(server, mut asked, 65_536)? > 0 { }
+}
+
+/// Looks for a primary when the only one froze, and says how that went.
+priv fn select_frozen(port: u16) -> str needs { Io } fails { Error } {
+    let client = Client.connect_with(Config { hosts: [Address { host: "127.0.0.1", port }], server_selection_timeout_ms: 2_500 })?
+    defer client.close()
+    std.sync.Shared.with_mutex(client.state) { mut s => s.looked_ns = 1 }
+    let start = std.sys.Clock.now()
+    let found = try pick_server(client, .Write, [], NO_DEADLINE)
+    let patient = since(start, std.sys.Clock.now()) / MS >= 2_000
+    let known = std.sync.Shared.with_mutex(client.state) { mut s => !(s.topology.servers()[0].kind is .Unknown) }
+    "found ${found is .Ok(_)}, patient $patient, known $known"
+}
+
+test "an operation gives a silent server one more chance, and doesn't go to it after that" {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let said = std.tasks.par_map([true, false].to_vec(), { serve =>
+            if serve { freeze_after_ping(listener) ?? (); "" } else { (match (try select_frozen(port)) { .Ok(s) => s.clone(), .Err(e) => "$e" }) }
+        })
+        assert said[1] == "found false, patient true, known false"
     }
 }

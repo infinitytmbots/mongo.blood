@@ -13,7 +13,7 @@ pub struct WatchOptions {
     pub more: bson.Document = bson.Document.new(),
 }
 
-/// Changes to a collection or database, as documents in MongoDB's change event format.
+/// Changes to a collection, a database or the whole cluster, as documents in MongoDB's change event format.
 ///
 /// After a broken connection or a new primary, the stream carries on where it was. It needs a
 /// replica set or a sharded cluster.
@@ -37,7 +37,7 @@ pub linear struct ChangeStream {
 /// What it takes to open the stream again.
 priv struct WatchQuery {
     priv database: str,
-    /// `.None` watches the whole database.
+    /// `.None` watches the whole database, or the cluster if `stage` says so.
     priv collection: Option<str>,
     priv settings: CollectionOptions,
     priv stage: bson.Document,
@@ -67,6 +67,13 @@ pub fn Database.watch(d: Database, pipeline: Vec<bson.Document>, options: WatchO
     start_watch(d.client, d.session, WatchQuery { database: d.name.clone(), collection: .None, settings: CollectionOptions {}, stage: first_stage(options)?, more: around_stage(options), batch_size: options.batch_size, pipeline: pipeline.clone() }, options)?
 }
 
+/// Watches every collection of every database, except `admin`, `config` and `local`. See [[Collection.watch]].
+pub fn Client.watch(c: Client, pipeline: Vec<bson.Document>, options: WatchOptions = WatchOptions {}) -> ChangeStream from { c } needs { Io } fails { Error } {
+    let stage = first_stage(options)?
+    stage.insert("allChangesForCluster", true)
+    start_watch(c, .None, WatchQuery { database: "admin", collection: .None, settings: CollectionOptions {}, stage, more: around_stage(options), batch_size: options.batch_size, pipeline: pipeline.clone() }, options)?
+}
+
 priv fn first_stage(options: WatchOptions) -> bson.Document from {} fails { Error } {
     let stage = bson.doc()
     if options.full_document { stage.insert("fullDocument", "updateLookup") }
@@ -88,7 +95,7 @@ priv fn around_stage(options: WatchOptions) -> bson.Document from {} {
     out
 }
 
-priv fn start_watch(c: Client, session: Option<view Session>, move watched: WatchQuery, options: WatchOptions) -> ChangeStream from { c, session } needs { Io } fails { Error } {
+priv fn start_watch(c: Client, move session: Option<view Session>, move watched: WatchQuery, options: WatchOptions) -> ChangeStream from { c, session } needs { Io } fails { Error } {
     let call = watch_call(c, session, watched, options.resume_after)?
     let name: str = if watched.collection is .Some(own) { own.clone() } else { r"$cmd.aggregate" }
     let cursor = query(c, session, move call, name, watched.settings.timeout_ms ?? c.config.timeout_ms, watched.batch_size)?

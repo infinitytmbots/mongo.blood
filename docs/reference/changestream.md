@@ -1,6 +1,6 @@
 ---
 title: ChangeStream
-description: "mongo.ChangeStream in Blood: changes to a collection or database, as documents in MongoDB's change event format."
+description: "mongo.ChangeStream in Blood: changes to a collection, a database or the whole cluster, as documents in MongoDB's change event format."
 parent: Reference
 nav_order: 1
 ---
@@ -19,7 +19,7 @@ pub linear struct ChangeStream {
 }
 ```
 
-Changes to a collection or database, as documents in MongoDB's change event format.
+Changes to a collection, a database or the whole cluster, as documents in MongoDB's change event format.
 
 After a broken connection or a new primary, the stream carries on where it was. It needs a
 replica set or a sharded cluster.

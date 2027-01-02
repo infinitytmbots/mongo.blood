@@ -1,8 +1,9 @@
 /// The whole client against a real server.
 ///
-/// Set `MONGO_TEST_URL` to a server these tests may write to: they create and drop the database
-/// `blood_mongo_test`. Without it, they do nothing. Tests that need a replica set skip themselves
-/// on a standalone server.
+/// Set `MONGO_TEST_URL` to a server these tests may write to: they create and drop the databases
+/// `blood_mongo_test`, `blood_mongo_names` and `blood_mongo_manage`. Without it, they do nothing. Tests
+/// that need a replica set skip themselves on a standalone server, and what the smaller tiers of
+/// Atlas refuse is left out there.
 namespace mongo.tests
 
 priv const TEST_DB: str = "blood_mongo_test"
@@ -60,6 +61,17 @@ test "live: insert, find, update and delete" {
 }
 
 priv fn failure_of<T>(r: Result<T, mongo.Error>) -> mongo.Error { if r is .Err(e) { e.clone() } else { mongo.Error.Closed("it succeeded") } }
+
+/// True if Atlas refuses something on this cluster's tier that other servers do.
+priv fn is_atlas_limit(e: mongo.Error) -> bool { e.code() == .Some(8000) }
+
+/// Whether the server runs JavaScript, which these tests use to make a query slow.
+priv fn has_javascript(c: mongo.Collection) -> bool needs { mongo.Io } fails { mongo.Error } {
+    match (try { c.find(bson.doc().with(r"$where", "true"))?.all<bson.Document>()? }) {
+        .Ok(_) => true,
+        .Err(e) => if is_atlas_limit(e) { false } else { fail e.clone() },
+    }
+}
 
 /// Reads five documents of many, and returns them with the id the server knows the cursor by.
 priv fn first_five(numbers: mongo.Collection) -> (Vec<i32>, i64) needs { mongo.Io } fails { mongo.Error, bson.Error } {
@@ -213,6 +225,7 @@ priv fn count_together(url: str) -> i32 needs { mongo.Io, std.tasks.Tasks } fail
     config.heartbeat_ms = 500
     let client = mongo.Client.connect_with(config)?
     defer client.close()
+    let primary = std.sync.Shared.with_mutex(client.state) { mut s => s.topology.servers()[s.topology.select(.Write, 0)[0]].address.clone() }
     let counter = client.collection(TEST_DB, "tasks")
     counter.drop()?
     counter.insert_one(bson.doc().with("_id", 1i32).with("n", 0i32))?
@@ -220,15 +233,15 @@ priv fn count_together(url: str) -> i32 needs { mongo.Io, std.tasks.Tasks } fail
     let d: Option<bson.Document> = counter.find_one(bson.doc())?
     counter.drop()?
     counter.insert_one(bson.doc())?
-    let patient = std.tasks.par_map([0u64, 1, 2, 3, 4, 5].to_vec(), { _i => slow_reads(counter) })
+    let slow_tasks: Vec<u64> = if has_javascript(counter)? { [0, 1, 2, 3, 4, 5] } else { [] }
+    let patient = std.tasks.par_map(slow_tasks, { _i => slow_reads(counter) })
     counter.drop()?
-    // Nothing was wrong with the server, so its connections must not have been thrown away.
-    let cleared = std.sync.Shared.with_mutex(client.state) { mut s =>
-        let n: u64 = 0
-        for server in s.topology.servers() { n += server.generation }
-        n
-    }
-    if fine.contains(false) || patient.contains(false) || cleared != 0 { -1 } else { (d ?? bson.doc()).get<i32>("n")? }
+    // Nothing was wrong with the primary, so its connections must not have been thrown away. The
+    // client may not have reached the others yet.
+    let cleared = std.sync.Shared.with_mutex(client.state) { mut s => s.topology.generation(primary) }
+    // The small tiers of Atlas can keep a busy client waiting for longer than this short heartbeat allows.
+    let dropped = cleared != 0 && !patient.is_empty()
+    if fine.contains(false) || patient.contains(false) || dropped { -1 } else { (d ?? bson.doc()).get<i32>("n")? }
 }
 
 test "live: tasks share one client and its pool" {
@@ -258,6 +271,7 @@ test "live: unacknowledged writes, concerns and time limits" {
         log.insert_one(bson.doc().with("a", 2i32))?
         assert log.count_documents(bson.doc())? == 2
 
+        if !has_javascript(log)? { log.drop()?; return }
         log.options.timeout_ms = .Some(200)
         let slow = bson.doc().with(r"$where", "sleep(2000) || true")
         let started = std.sys.Clock.now()
@@ -292,6 +306,92 @@ test "live: names of databases and collections" {
         assert names == ["one", "two"] && client.database_names()?.contains("blood_mongo_names")
         db.drop()?
         assert !client.database_names()?.contains("blood_mongo_names")
+    }
+}
+
+test "live: databases and collections can be listed, renamed and modified" {
+    provide { std.sys.Host, tls.Unaudited } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        let db = client.database("blood_mongo_manage")
+        db.drop()?
+        let pets = db.collection("pets")
+        pets.insert_many([bson.doc().with("_id", 1i32).with("name", "Rex"), bson.doc().with("_id", 2i32).with("name", "Bo")])?
+        db.create_collection("dogs", bson.doc().with("viewOn", "pets").with("pipeline", bson.array<bson.Document>([])))?
+        let here = mongo.ListOptions { filter: bson.doc().with("name", "blood_mongo_manage") }
+        let found = client.list_databases(here)?
+        assert found.len() == 1 && !found[0].get<bool>("empty")? && client.database_names(here)? == ["blood_mongo_manage"]
+        assert client.database_names(mongo.ListOptions { filter: bson.doc().with("name", "blood_mongo_manage").with("empty", false) })? == ["blood_mongo_manage"]
+        let views = mongo.ListOptions { filter: bson.doc().with("type", "view"), more: bson.doc().with("authorizedCollections", true) }
+        assert db.collection_names(views)? == ["dogs"]
+        assert db.list_collections(views)?[0].get<bson.Document>("options")?.get<str>("viewOn")? == "pets"
+
+        pets.create_index(bson.doc().with("name", 1i32))?
+        pets.create_index(bson.doc().with("name", -1i32))?
+        pets.drop_all_indexes()?
+        assert [i.get<str>("name")? for i in pets.list_indexes()?] == ["_id_"]
+        pets.modify(bson.doc().with("validator", bson.doc().with("name", bson.doc().with(r"$type", "string"))))?
+        assert (try pets.insert_one(bson.doc().with("name", 7i32))) is .Err(.Write(_))
+
+        pets.rename("animals")?
+        db.collection("other").insert_one(bson.doc())?
+        assert failure_of(try db.collection("other").rename("animals")).code() == .Some(48)
+        assert db.collection("animals").count_documents(bson.doc())? == 2
+        db.collection("other").rename("animals", true)?
+        assert db.collection("animals").count_documents(bson.doc())? == 1
+        db.drop()?
+    }
+}
+
+test "live: databases can be aggregated, and any command can answer with a cursor" {
+    provide { std.sys.Host, tls.Unaudited } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        let db = client.database(TEST_DB)
+        let numbers = db.collection("commands")
+        numbers.drop()?
+        numbers.insert_many([bson.doc().with("_id", i) for i in 0i32..7])?
+        let documents: Vec<bson.Document> = [bson.doc().with(r"$documents", bson.array([bson.doc().with("a", 1i32), bson.doc().with("a", 2i32)]))]
+        assert db.aggregate(documents, mongo.AggregateOptions { batch_size: 1 })?.all<bson.Document>()?.len() == 2
+        let command = bson.doc().with("find", "commands").with("sort", bson.doc().with("_id", 1i32)).with("batchSize", 2i32)
+        let options = mongo.CursorCommandOptions { batch_size: 3, comment: .Some(.Str("rest")), read_preference: .Some(mongo.ReadPreference { mode: .SecondaryPreferred }) }
+        // A secondary may not have all of them yet.
+        assert db.run_cursor_command(command)?.all<bson.Document>()?.len() == 7
+        assert db.run_cursor_command(command, options)?.all<bson.Document>()?.len() <= 7
+        assert db.run_command(bson.doc().with("ping", 1i32), mongo.CommandOptions { read_preference: .Some(mongo.ReadPreference { mode: .Nearest }) })?.get<f64>("ok")? == 1.0
+        numbers.drop()?
+    }
+}
+
+test "live: a client watches all databases, and transactions take options" {
+    provide { std.sys.Host, tls.Unaudited } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        if !is_replica_set(client)? { return }
+        let log = client.collection(TEST_DB, "options_of_transactions")
+        log.drop()?
+        log.insert_one(bson.doc().with("_id", 0i32))?
+        let stream = client.watch([bson.doc().with(r"$match", bson.doc().with("ns.coll", "options_of_transactions"))])?
+        defer stream.close()
+        let majority = mongo.WriteConcern { w: .Some(.Majority) }
+        let usual = mongo.TransactionOptions { read_concern: .Some("snapshot"), write_concern: .Some(majority), commit_timeout_ms: 5_000 }
+        let session = client.start_session(mongo.SessionOptions { transaction: usual })?
+        defer session.close()
+        session.begin()?
+        let own = session.collection(TEST_DB, "options_of_transactions")
+        assert own.count_documents(bson.doc())? == 1
+        // With `snapshot`, a write from outside that comes later doesn't show.
+        log.insert_one(bson.doc().with("_id", 1i32))?
+        assert own.count_documents(bson.doc())? == 1
+        own.insert_one(bson.doc().with("_id", 2i32))?
+        session.commit()?
+        // A commit can be repeated, with the same options.
+        session.commit()?
+        for id in 1i32..3 {
+            let .Some(event) = stream.next<bson.Document>(10_000)? else { assert false; return }
+            assert event.get<bson.Document>("documentKey")?.get<i32>("_id")? == id && event.get<bson.Document>("ns")?.get<str>("db")? == TEST_DB
+        }
+        log.drop()?
     }
 }
 
@@ -452,7 +552,11 @@ test "live: reads can go to a secondary, and writes survive a new primary" {
         assert copy.find(bson.doc())?.all<bson.Document>()?.len() == 10
 
         // The primary refuses the next write, so the client has to find the new one.
-        let _ = try client.database("admin").run_command(bson.doc().with("replSetStepDown", 10i32).with("force", true))
+        let down = try client.database("admin").run_command(bson.doc().with("replSetStepDown", 10i32).with("force", true))
+        if down is .Err(e) && is_atlas_limit(e) && std.sys.Env.var("MONGO_TEST_REQUIRE_FAILOVER") is .None {
+            log.drop()?
+            return
+        }
         log.options.write_concern = .Some(mongo.WriteConcern { w: .Some(.Majority) })
         for i in 10i32..30 { log.insert_one(bson.doc().with("_id", i))? }
         assert log.count_documents(bson.doc())? == 30
@@ -502,16 +606,23 @@ test "live: every operation takes the server's other options" {
         let unchecked = mongo.InsertOptions { ordered: false, more: bson.doc().with("bypassDocumentValidation", true).with("comment", "import") }
         people.insert_many([bson.doc().with("n", "text").with("name", "Bo"), bson.doc().with("n", 5i32).with("name", "Bo")], unchecked)?
         // Every command of a bulk write gets only the options that the server knows for it.
-        let variables = bson.doc().with("wanted", "Bo")
+        let variables = bson.doc().with("let", bson.doc().with("wanted", "Bo"))
         let is_wanted = bson.doc().with(r"$expr", bson.doc().with(r"$eq", bson.array([r"$name", r"$$wanted"])))
+        let age = bson.doc().with(r"$set", bson.doc().with("old", 0i32))
+        // Atlas checks the quota of its smaller tiers with a query that lacks the variables of `let`. There, the rest goes without them.
+        if (try people.update_many(is_wanted, age, mongo.UpdateOptions { more: variables.clone().with("bypassDocumentValidation", true) })) is .Err(e) && is_atlas_limit(e) {
+            variables = bson.doc()
+            is_wanted = bson.doc().with("name", "Bo")
+        }
+        assert people.update_many(is_wanted, age, mongo.UpdateOptions { more: variables.clone().with("bypassDocumentValidation", true) })?.matched == 2
         let done = people.bulk_write([
             .Insert(bson.doc().with("n", "text").with("name", "Cy")),
             .UpdateMany { filter: is_wanted.clone(), pipeline: [bson.doc().with(r"$set", bson.doc().with("old", r"$n"))] },
             .ReplaceOne { filter: ada.clone(), replacement: bson.doc().with("n", 9i32).with("name", "ada"), more: any_case.clone() },
             .DeleteOne { filter: is_wanted.clone() },
-        ], mongo.BulkOptions { more: bson.doc().with("let", variables.clone()).with("bypassDocumentValidation", true).with("comment", "bulk") })?
+        ], mongo.BulkOptions { more: variables.clone().with("bypassDocumentValidation", true).with("comment", "bulk") })?
         assert done.inserted == 1 && done.matched == 3 && done.deleted == 1
-        assert people.delete_many(is_wanted, mongo.DeleteOptions { more: bson.doc().with("let", variables) })? == 1
+        assert people.delete_many(is_wanted, mongo.DeleteOptions { more: variables })? == 1
         assert people.delete_one(ada)? == 0 && people.delete_many(ada, mongo.DeleteOptions { more: noted })? == 2
         people.drop()?
     }

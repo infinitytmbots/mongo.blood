@@ -12,7 +12,7 @@ This example connects to a local MongoDB server, inserts a document and reads it
 {: .warning }
 > **Not for production yet.** The driver uses Blood 0.0.30 for TLS and cryptography. Neither has been audited.
 
-Tests cover MongoDB 7.0, 8.0, 8.3 and 9.0, on standalone servers and replica sets. Atlas and sharded clusters remain [unverified](security-and-limits.html).
+Tests cover MongoDB 7.0, 8.0, 8.3 and 9.0, on standalone servers and replica sets. The driver was also tested by hand on Atlas's shared tier. Sharded clusters remain [unverified](security-and-limits.html).
 
 ## Benchmarks
 
@@ -38,7 +38,7 @@ Package {
         Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.6" } }
         Dep {
             name: "mongo"
-            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.3.1" }
+            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.4.0" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

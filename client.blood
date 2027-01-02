@@ -42,7 +42,7 @@ priv const MS: u64 = 1_000_000
 priv const RETRY_CHECK_NS: u64 = 500 * MS
 /// How long an unreachable server is left alone while the others can do the work.
 priv const UNREACHABLE_REST_NS: u64 = 30_000 * MS
-/// How long an operation may be held up to look at the servers again.
+/// How long an operation may be held up to look at the servers again. Twice that if one is in doubt.
 priv const REFRESH_LIMIT_MS: u64 = 1_000
 /// Idle connections older than this are checked before use, because servers and firewalls close them.
 priv const TRUST_IDLE_NS: u64 = 1_000 * MS
@@ -107,19 +107,31 @@ pub fn Client.collection(c: Client, database: view str, name: view str) -> Colle
     Collection { client: c, session: .None, database: database.to_owned(), name: name.to_owned() }
 }
 
+/// The databases the login may see, as the server describes them: with their `name`, `sizeOnDisk` and `empty`.
+pub fn Client.list_databases(c: Client, options: ListOptions = ListOptions {}) -> Vec<bson.Document> from {} needs { Io } fails { Error } {
+    c.listed(options, false)?
+}
+
 /// The names of all databases the login may see.
-pub fn Client.database_names(c: Client) -> Vec<str> needs { Io } fails { Error } {
+pub fn Client.database_names(c: Client, options: ListOptions = ListOptions {}) -> Vec<str> from {} needs { Io } fails { Error } {
+    [d.get<str>("name") ?? "" for d in c.listed(options, is_by_name(options.filter))?]
+}
+
+priv fn Client.listed(c: Client, options: ListOptions, name_only: bool) -> Vec<bson.Document> from {} needs { Io } fails { Error } {
+    let body = bson.doc().with("listDatabases", 1i32)
+    if name_only { body.insert("nameOnly", true) }
+    set(mut body, "filter", options.filter)
+    add_more(mut body, options.more, .ListDatabases)?
     let call = Call {
         database: "admin",
-        body: bson.doc().with("listDatabases", 1i32).with("nameOnly", true),
+        body,
         kind: .Read,
         need: .Read(ReadPreference {}),
         retry: true,
         deadline: call_deadline(c.config.timeout_ms),
     }
     let reply = run_once(c, .None, call)?
-    let found = decode<Vec<bson.Document>>(reply, "databases")?
-    [d.get<str>("name") ?? "" for d in found]
+    decode<Vec<bson.Document>>(reply, "databases")?
 }
 
 /// Ends the client's sessions and closes its connections. Close cursors and sessions first.
@@ -319,9 +331,13 @@ priv fn refresh_servers(c: Client, now: u64, limit: u64) needs { std.sys.Net, st
 }
 
 /// Says hello to one server and takes in the answer, or marks it unreachable. A server whose
-/// connections are all busy is left alone: it is plainly there.
+/// connections are all busy is left alone: it is plainly there. So is one that had too little time.
 priv fn look_at(c: Client, address: Address, deadline: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    // An operation only waits a moment for news, and the servers before this one may have used that up.
+    // So this can be much less than a slow server is allowed to take.
+    let allowed = std.u64.saturating_mul(c.config.connect_timeout_ms, MS)
+    let hurried = allowed == 0 || since(std.sys.Clock.now(), deadline) < allowed / 10 * 9
     let news: Result<internal.topology.Server, Error> = try {
         let .Some(lease) = check_out(c, address, false, deadline)? else { return }
         let asked: Result<(), Error> = if lease.fresh { .Ok(()) } else { try { let _ = conn_hello(mut lease.conn, c.config, deadline)?; .Ok(()) } catch { e => .Err(e) } }
@@ -339,6 +355,15 @@ priv fn look_at(c: Client, address: Address, deadline: u64)
             std.sync.Shared.with_mutex(c.state) { mut s => if s.looked_ns == 0 { s.looked_ns = now } }
         },
         .Err(e) => {
+            if hurried && e is .Timeout { .. } {
+                let spared = std.sync.Shared.with_mutex(c.state) { mut s =>
+                    let doubted = s.topology.cut_short(address)
+                    // Long ago, so the operation looks again before it goes to a server that may be gone.
+                    if doubted { s.looked_ns = 1 }
+                    doubted
+                }
+                if spared { fail e }
+            }
             let why = match e {
                 .Network { reason, .. } | .Tls { reason, .. } => reason.clone(),
                 other => "$other",

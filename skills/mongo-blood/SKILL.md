@@ -25,7 +25,7 @@ Package {
         Dep { name: "bson", source: .Git { url: "https://github.com/infinitytmbots/bson.blood", tag: "v0.1.6" } }
         Dep {
             name: "mongo"
-            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.3.1" }
+            source: .Git { url: "https://github.com/infinitytmbots/mongo.blood", tag: "v0.4.0" }
             caps: [.Clock, .Fs, .Net, .Random]
         }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
@@ -168,6 +168,7 @@ fn transfer(client: mongo.Client, from: str, to: str, points: i64) needs { mongo
 - Write `try` before the function in the block. With `?` there, a conflict isn't tried again.
 - The block can run several times. Send mails and call other services after it.
 - Don't write a loop around it. It tries again by itself, and repeats a commit that got no answer.
+- Options go before the block: `session.with_transaction(mongo.TransactionOptions { read_concern: .Some("snapshot") }) { s => .. }`. A collection's own read concern, write concern and read preference don't count in a transaction.
 
 ## Tests
 
@@ -209,7 +210,7 @@ test "adding points survives a lost connection" {
 
 Don't write these yourself: a connection pool, a second try after a lost connection, finding the new primary, an `_id` for a document without one, splitting large inserts, running a transaction again, resuming a change stream after a broken connection, and turning documents into JSON (`document.to_json()`).
 
-Not there: GridFS, transactions on sharded clusters, client-side encryption, TLS 1.2 and logins other than SCRAM. [All limits](https://mongo.bloodpkgs.org/security-and-limits.html). For a command without a method, use `run_command`, with the command's name as the first field.
+Not there: GridFS, transactions on sharded clusters, client-side encryption, TLS 1.2 and logins other than SCRAM. [All limits](https://mongo.bloodpkgs.org/security-and-limits.html). For a command without a method, use `run_command`, or `run_cursor_command` if it answers with a cursor. The command's name is the first field.
 
 ## Signatures
 
@@ -222,14 +223,19 @@ mongo.Client
   Client.connect_with(config: Config) -> Client !
   .database(name: view str) -> Database
   .collection(database: view str, name: view str) -> Collection
-  .database_names() -> Vec<str> !
+  .list_databases(options: ListOptions = {}) -> Vec<bson.Document> !
+  .database_names(options: ListOptions = {}) -> Vec<str> !
   .close() needs { Io }
-  .start_session() -> Session needs { std.sys.Clock, std.sys.Random } fails { Error }
+  .start_session(options: SessionOptions = {}) -> Session needs { std.sys.Clock, std.sys.Random } fails { Error }
+  .watch(pipeline: Vec<bson.Document>, options: WatchOptions = {}) -> ChangeStream !
 mongo.Database
   .collection(name: view str) -> Collection
   .create_collection(name: view str, options: bson.Document = bson.Document.new()) !
-  .run_command(body: bson.Document) -> bson.Document !
-  .collection_names() -> Vec<str> !
+  .run_command(body: bson.Document, options: CommandOptions = {}) -> bson.Document !
+  .run_cursor_command(body: bson.Document, options: CursorCommandOptions = {}) -> Cursor !
+  .aggregate(pipeline: Vec<bson.Document>, options: AggregateOptions = {}) -> Cursor !
+  .list_collections(options: ListOptions = {}) -> Vec<bson.Document> !
+  .collection_names(options: ListOptions = {}) -> Vec<str> !
   .drop() !
   .watch(pipeline: Vec<bson.Document>, options: WatchOptions = {}) -> ChangeStream !
 mongo.Collection
@@ -255,6 +261,9 @@ mongo.Collection
   .create_index(keys: bson.Document, options: IndexOptions = {}) -> str !
   .list_indexes() -> Vec<bson.Document> !
   .drop_index(name: str) !
+  .drop_all_indexes() !
+  .rename(to: str, drop_target: bool = false) !
+  .modify(changes: bson.Document) !
   .drop() !
   .watch(pipeline: Vec<bson.Document>, options: WatchOptions = {}) -> ChangeStream !
 mongo.Cursor
@@ -266,11 +275,11 @@ mongo.Cursor
 mongo.Session
   .database(name: view str) -> Database
   .collection(database: view str, name: view str) -> Collection
-  .begin() fails { Error }
+  .begin(options: TransactionOptions = {}) fails { Error }
   .commit() !
   .abort() needs { Io }
   .close() needs { Io }
-  .with_transaction<T>(body: |Session| -> Result<T, Error> fails E) -> T needs { Io } fails { Error, E }
+  .with_transaction<T>(options: TransactionOptions = {}, body: |Session| -> Result<T, Error> fails E) -> T needs { Io } fails { Error, E }
 mongo.ChangeStream
   .next<T: bson.Decode>(wait_ms: u64) -> Option<T> !
   .resume_token() -> Option<bson.Document>

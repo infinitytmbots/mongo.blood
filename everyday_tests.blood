@@ -1,0 +1,227 @@
+/// Managing databases and collections, transaction options and error labels, on a fake server.
+namespace mongo.tests
+
+priv fn databases(names: Vec<str>) -> mongo.FakeReply {
+    .Document(bson.doc().with("databases", [bson.doc().with("name", n).with("sizeOnDisk", 8192i64).with("empty", false) for n in names]))
+}
+
+test "databases and collections are listed with their details, or by name only" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let client = fake.client()
+        fake.reply("listDatabases", databases(["app", "logs"]))
+        let all = client.list_databases()?
+        assert all.len() == 2 && all[1].get<str>("name")? == "logs" && all[1].get<i64>("sizeOnDisk")? == 8192
+        assert last(fake) == bson.doc().with("listDatabases", 1i32) && fake.sent()[0].database == "admin"
+
+        let app_only = bson.doc().with("name", "app")
+        fake.reply("listDatabases", databases(["app"]))
+        assert client.database_names(mongo.ListOptions { filter: app_only.clone(), more: bson.doc().with("authorizedDatabases", true) })? == ["app"]
+        assert last(fake).get<bool>("nameOnly")? && last(fake).get<bson.Document>("filter")? == app_only && last(fake).get<bool>("authorizedDatabases")?
+
+        // The server applies `nameOnly` first, so a filter on anything else would find nothing.
+        fake.reply("listDatabases", databases(["app"]))
+        assert client.database_names(mongo.ListOptions { filter: bson.doc().with("empty", false) })? == ["app"]
+        assert !last(fake).contains("nameOnly")
+
+        let db = client.database("app")
+        let found = bson.doc().with("name", "pets").with("type", "collection").with("options", bson.doc().with("capped", true))
+        fake.reply("listCollections", .Documents([found.clone()]))
+        assert db.list_collections(mongo.ListOptions { more: noted("audit") })? == [found.clone()]
+        assert !last(fake).contains("nameOnly") && last(fake).get<str>("comment")? == "audit"
+
+        for (filter, name_only) in [(bson.doc(), true), (app_only, true), (bson.doc().with("type", "view"), false)] {
+            fake.reply("listCollections", .Documents([found.clone()]))
+            assert db.collection_names(mongo.ListOptions { filter: filter.clone() })? == ["pets"]
+            assert last(fake).contains("nameOnly") == name_only
+        }
+
+        let sent = fake.sent().len()
+        let bad = mongo.ListOptions { more: bson.doc().with("nameOnly", true) }
+        assert (try client.list_databases(bad)) is .Err(.Argument(_)) && (try db.list_collections(bad)) is .Err(.Argument(_))
+        assert fake.sent().len() == sent
+    }
+}
+
+test "collections can be renamed and modified, and lose all indexes at once" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        for command in ["renameCollection", "renameCollection", "collMod", "dropIndexes"] { fake.reply(command, .Document(bson.doc())) }
+        pets.rename("animals")?
+        assert last(fake) == bson.doc().with("renameCollection", "app.pets").with("to", "app.animals") && fake.sent()[0].database == "admin"
+        pets.rename("old.animals", true)?
+        assert last(fake).get<str>("to")? == "app.old.animals" && last(fake).get<bool>("dropTarget")?
+        pets.modify(bson.doc().with("validationLevel", "moderate"))?
+        assert last(fake) == bson.doc().with("collMod", "pets").with("validationLevel", "moderate")
+        pets.drop_all_indexes()?
+        assert last(fake) == bson.doc().with("dropIndexes", "pets").with("index", "*")
+
+        for name in ["", ".x", "a\0b"] { assert (try pets.rename(name)) is .Err(.Argument(_)) }
+        assert (try pets.modify(bson.doc())) is .Err(.Argument(_))
+        assert (try pets.modify(bson.doc().with("drop", "pets"))) is .Err(.Argument(_))
+        assert (try pets.drop_index("*")) is .Err(.Argument(_))
+        assert fake.sent().len() == 4
+    }
+}
+
+test "a whole database can be aggregated" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let db = fake.client().database("app")
+        let stages: Vec<bson.Document> = [bson.doc().with(r"$documents", bson.array([bson.doc().with("a", 1i32)]))]
+        fake.reply("aggregate", .Documents([bson.doc().with("a", 1i32)]))
+        assert db.aggregate(stages, mongo.AggregateOptions { batch_size: 3, more: noted("all") })?.all<bson.Document>()?.len() == 1
+        let sent = last(fake)
+        assert sent.get<i32>("aggregate")? == 1 && sent.get<bson.Document>("cursor")?.get<i32>("batchSize")? == 3 && sent.get<str>("comment")? == "all"
+        // A pipeline that writes must not run twice.
+        fake.reply("aggregate", .Disconnect)
+        assert (try { db.aggregate([bson.doc().with(r"$out", "copy")])?.all<bson.Document>()? }) is .Err(.Network { .. })
+        assert fake.sent().len() == 2
+    }
+}
+
+test "a client can watch the whole cluster" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        fake.reply("aggregate", .Documents([]))
+        let stream = fake.client().watch([bson.doc().with(r"$match", bson.doc())], mongo.WatchOptions { full_document: true })?
+        defer stream.close()
+        let sent = last(fake)
+        let first = statements(sent, "pipeline")[0].get<bson.Document>(r"$changeStream")?
+        assert fake.sent()[0].database == "admin" && sent.get<i32>("aggregate")? == 1 && statements(sent, "pipeline").len() == 2
+        assert first.get<bool>("allChangesForCluster")? && first.get<str>("fullDocument")? == "updateLookup"
+    }
+}
+
+test "any command that answers with a cursor can be read as one" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let db = fake.client().database("app")
+        let batch = bson.doc().with("id", 9i64).with("ns", "app.$$cmd.listCollections").with("firstBatch", bson.array([bson.doc().with("name", "a")]))
+        fake.reply("listCollections", .Document(bson.doc().with("cursor", batch)))
+        fake.reply("getMore", .Documents([bson.doc().with("name", "b")]))
+        let options = mongo.CursorCommandOptions { batch_size: 5, comment: .Some(.Str("more")) }
+        let names = [d.get<str>("name")? for d in db.run_cursor_command(bson.doc().with("listCollections", 1i32), options)?.all<bson.Document>()?]
+        assert names == ["a", "b"]
+        // The server says where the cursor lives.
+        assert last(fake).get<str>("collection")? == "$$cmd.listCollections" && last(fake).get<i32>("batchSize")? == 5 && last(fake).get<str>("comment")? == "more"
+        assert !fake.sent()[0].command.contains("comment")
+        fake.reply("dbStats", .Document(bson.doc().with("objects", 1i32)))
+        assert (try { db.run_cursor_command(bson.doc().with("dbStats", 1i32))?.all<bson.Document>()? }) is .Err(.Protocol(_))
+        // Without a name there is no way to ask for the rest. If this was all, it doesn't matter.
+        for id in [9i64, 0] {
+            let nameless = bson.doc().with("id", id).with("firstBatch", bson.array([bson.doc().with("name", "a")]))
+            fake.reply("listCollections", .Document(bson.doc().with("cursor", nameless)))
+            let sent = fake.sent().len()
+            let got = try { db.run_cursor_command(bson.doc().with("listCollections", 1i32))?.all<bson.Document>()? }
+            assert (if id == 0 { got is .Ok(_) } else { got is .Err(.Protocol(_)) }) && fake.sent().len() == sent + 1
+        }
+    }
+}
+
+priv fn level_of(sent: mongo.SentCommand) -> str { part(sent.command, "readConcern").get<str>("level") ?? "" }
+
+test "a transaction takes its options from begin, the session and the client, in that order" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let usual = mongo.TransactionOptions { read_concern: .Some("snapshot"), write_concern: .Some(mongo.WriteConcern { w: .Some(.Majority) }), commit_timeout_ms: 900 }
+        let session = fake.client().start_session(mongo.SessionOptions { transaction: usual })?
+        defer session.close()
+        let pets = session.collection("app", "pets")
+        // A collection's own read concern doesn't count in a transaction.
+        pets.options.read_concern = .Some("local")
+        session.begin()?
+        pets.insert_one(bson.doc().with("_id", 1i32))?
+        session.commit()?
+        session.begin(mongo.TransactionOptions { read_concern: .Some("majority"), write_concern: .Some(mongo.WriteConcern { w: .Some(.Nodes(1)) }) })?
+        pets.insert_one(bson.doc().with("_id", 2i32))?
+        session.commit()?
+        let sent = fake.sent()
+        assert [s.name() for s in sent] == ["insert", "commitTransaction", "insert", "commitTransaction"]
+        assert level_of(sent[0]) == "snapshot" && level_of(sent[2]) == "majority"
+        assert part(sent[1].command, "writeConcern").get<str>("w")? == "majority" && part(sent[3].command, "writeConcern").get<i32>("w")? == 1
+
+        // The options of one transaction don't stay for the next.
+        session.with_transaction(mongo.TransactionOptions { read_concern: .Some("local") }) { s => try hire(s) }?
+        session.with_transaction { s => try hire(s) }?
+        let levels = [level_of(s) for s in fake.sent() if s.name() == "insert" && s.command.contains("readConcern")]
+        assert levels == ["snapshot", "majority", "local", "snapshot"]
+    }
+}
+
+test "a transaction refuses options that can't work" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let session = fake.client().start_session()?
+        defer session.close()
+        let pets = session.collection("app", "pets")
+        assert (try session.begin(mongo.TransactionOptions { write_concern: .Some(mongo.WriteConcern { w: .Some(.Nodes(0)) }) })) is .Err(.Argument(_))
+        session.begin(mongo.TransactionOptions { read_preference: .Some(mongo.ReadPreference { mode: .Secondary }) })?
+        let db = session.database("app")
+        for e in [
+            failure_of(try { pets.find(bson.doc())?.all<bson.Document>()? }),
+            failure_of(try db.run_command(bson.doc().with("find", "pets"))),
+            failure_of(try { db.run_cursor_command(bson.doc().with("find", "pets"))?.all<bson.Document>()? }),
+            failure_of(try db.list_collections()),
+        ] { assert "$e" == "read preference in a transaction must be primary" }
+        // Writes go to the primary anyway.
+        pets.insert_one(bson.doc().with("_id", 1i32))?
+        session.commit()?
+        session.begin()?
+        let nearest = mongo.CommandOptions { read_preference: .Some(mongo.ReadPreference { mode: .Nearest }) }
+        assert "${failure_of(try db.run_command(bson.doc().with("find", "pets"), nearest))}" == "read preference in a transaction must be primary"
+        assert [s.name() for s in fake.sent()] == ["insert", "commitTransaction"]
+    }
+}
+
+test "connection errors carry the labels that say what to repeat" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let (transient, retryable, unknown) = ("TransientTransactionError", "RetryableWriteError", "UnknownTransactionCommitResult")
+        let pets = fake.client().collection("app", "pets")
+        for _ in 0u64..2 { fake.reply("insert", .Disconnect) }
+        let lost = failure_of(try pets.insert_one(bson.doc().with("_id", 1i32)))
+        assert lost.has_label(retryable) && !lost.has_label(transient)
+        for _ in 0u64..2 { fake.reply("find", .Disconnect) }
+        let unread = failure_of(try { pets.find(bson.doc())?.all<bson.Document>()? })
+        assert unread is .Network { .. } && !unread.has_label(retryable) && !unread.has_label(transient)
+        // The driver never repeats this one, so it must not say that it can be.
+        fake.reply("update", .Disconnect)
+        assert !failure_of(try pets.update_many(bson.doc(), bson.doc().with(r"$set", bson.doc().with("a", 1i32)))).has_label(retryable)
+
+        let session = fake.client().start_session()?
+        defer session.close()
+        session.begin()?
+        fake.reply("insert", .Disconnect)
+        let inside = failure_of(try session.collection("app", "pets").insert_one(bson.doc().with("_id", 2i32)))
+        assert inside is .Network { .. } && inside.has_label(transient) && !inside.has_label(retryable)
+        session.abort()
+        session.begin()?
+        session.collection("app", "pets").insert_one(bson.doc().with("_id", 3i32))?
+        for _ in 0u64..2 { fake.reply("commitTransaction", .Disconnect) }
+        let uncertain = failure_of(try session.commit())
+        assert uncertain.has_label(unknown) && uncertain.has_label(retryable) && !uncertain.has_label(transient)
+    }
+}
+
+test "a session can start right after a connection broke" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        fake.reply("update", .Disconnect)
+        let change = bson.doc().with(r"$set", bson.doc().with("a", 1i32))
+        assert (try fake.client().collection("app", "pets").update_many(bson.doc(), change)) is .Err(.Network { .. })
+        let session = fake.client().start_session()?
+        defer session.close()
+        assert session.with_transaction { s => try hire(s) }? == 7
+    }
+}

@@ -55,10 +55,40 @@ priv enum Stage {
 
 priv fn active(stage: Stage) -> bool { stage == .Begun || stage == .Running }
 
-@derive(Copy)
+/// Options of a transaction. What is left out comes from the session's [[SessionOptions]], and then from the client.
+pub struct TransactionOptions {
+    /// What the transaction's reads see, such as `snapshot` or `majority`. A collection's own read concern doesn't count.
+    pub read_concern: Option<str> = .None,
+    /// How widely the commit has to be confirmed. The writes before it have no write concern of their own.
+    pub write_concern: Option<WriteConcern> = .None,
+    /// MongoDB reads only from the primary in a transaction, so reads fail with any other mode. Without this
+    /// option they use the primary, also if the client or collection prefers another server.
+    pub read_preference: Option<ReadPreference> = .None,
+    /// How long the server may take for the commit. 0 sets no limit.
+    pub commit_timeout_ms: u64 = 0,
+}
+
+/// Options for [[Client.start_session]].
+pub struct SessionOptions {
+    /// For the session's transactions, unless one has its own.
+    pub transaction: TransactionOptions = TransactionOptions {},
+}
+
+/// Fills in what `first` leaves out.
+priv fn or_options(first: TransactionOptions, second: TransactionOptions) -> TransactionOptions from {} {
+    TransactionOptions {
+        read_concern: if first.read_concern is .Some(_) { first.read_concern.clone() } else { second.read_concern.clone() },
+        write_concern: if first.write_concern is .Some(_) { first.write_concern.clone() } else { second.write_concern.clone() },
+        read_preference: if first.read_preference is .Some(_) { first.read_preference.clone() } else { second.read_preference.clone() },
+        commit_timeout_ms: if first.commit_timeout_ms > 0 { first.commit_timeout_ms } else { second.commit_timeout_ms },
+    }
+}
+
 priv struct SessionState {
     priv server: ServerSession,
     priv stage: Stage,
+    /// Of the current transaction, or the last one.
+    priv options: TransactionOptions = TransactionOptions {},
     priv deadline: u64 = NO_DEADLINE,
     priv operation_time: Option<bson.Timestamp>,
 }
@@ -69,15 +99,16 @@ priv struct SessionState {
 /// aren't part of the session. A session serves one task at a time.
 pub struct Session {
     priv client: view Client,
+    priv defaults: TransactionOptions,
     priv state: std.sync.Shared<std.sync.Mutex<SessionState>>,
 }
 
 /// Starts a session. Fails with [[Error.Unsupported]] if the servers have none.
-pub fn Client.start_session(c: Client) -> Session from { c } needs { std.sys.Clock, std.sys.Random } fails { Error } {
-    let supported = std.sync.Shared.with_mutex(c.state) { mut s => s.topology.session_minutes() is .Some(_) }
-    if !supported { fail .Unsupported("sessions on this server") }
+pub fn Client.start_session(c: Client, options: SessionOptions = SessionOptions {}) -> Session from { c } needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let lacking = std.sync.Shared.with_mutex(c.state) { mut s => s.topology.lacks_sessions() }
+    if lacking { fail .Unsupported("sessions on this server") }
     let state = SessionState { server: take_session(c)?, stage: .Idle, operation_time: .None }
-    Session { client: c, state: std.sync.Shared.new_mutex(state) }
+    Session { client: c, defaults: options.transaction.clone(), state: std.sync.Shared.new_mutex(state) }
 }
 
 /// A database whose operations are part of this session.
@@ -89,8 +120,9 @@ pub fn Session.collection(s: Session, database: view str, name: view str) -> Col
 }
 
 /// Begins a transaction. It needs a replica set, and ends with [[Session.commit]] or [[Session.abort]].
-pub fn Session.begin(s: Session) fails { Error } {
-    if s.client.config.write_concern.w == .Some(.Nodes(0)) { fail .Argument("transactions do not support unacknowledged write concern") }
+pub fn Session.begin(s: Session, options: TransactionOptions = TransactionOptions {}) fails { Error } {
+    let chosen = or_options(options, s.defaults)
+    if (chosen.write_concern ?? s.client.config.write_concern).w == .Some(.Nodes(0)) { fail .Argument("transactions do not support unacknowledged write concern") }
     let sharded = std.sync.Shared.with_mutex(s.client.state) { mut state => state.topology.kind() is .Sharded }
     if sharded { fail .Unsupported("transactions on a sharded cluster") }
     let open = std.sync.Shared.with_mutex(s.state) { mut state =>
@@ -98,6 +130,7 @@ pub fn Session.begin(s: Session) fails { Error } {
         if !was {
             state.server.number += 1
             state.stage = .Begun
+            state.options = chosen.clone()
         }
         was
     }
@@ -116,7 +149,7 @@ pub fn Session.commit(s: Session) needs { Io } fails { Error } {
         .Running | .Committed => {
             let deadline = operation_deadline(s, call_deadline(s.client.config.timeout_ms))
             defer set_stage(s, .Committed)
-            let concern = s.client.config.write_concern.clone()
+            let concern = transaction_concern(s)
             let safe = WriteConcern { w: .Some(.Majority), journal: concern.journal, timeout_ms: if concern.timeout_ms == 0 { 10_000 } else { concern.timeout_ms } }
             let first = if stage == .Committed { safe.clone() } else { concern }
             if (try end_transaction(s, "commitTransaction", first, deadline)) is .Err(e) {
@@ -140,6 +173,20 @@ priv fn commit_error(move e: Error) -> Error {
     }
 }
 
+priv fn transaction_concern(s: Session) -> WriteConcern from {} {
+    std.sync.Shared.with_mutex(s.state) { mut state => state.options.write_concern.clone() } ?? s.client.config.write_concern.clone()
+}
+
+/// Fails if the transaction was told to read from a server that can't do it.
+priv fn check_transaction_read(session: Option<view Session>, own: Option<ReadPreference> = .None) fails { Error } {
+    let .Some(s) = session else { return }
+    let wrong = std.sync.Shared.with_mutex(s.state) { mut state =>
+        let chosen: Option<ReadPreference> = if own is .Some(p) { .Some(p.clone()) } else { state.options.read_preference.clone() }
+        active(state.stage) && chosen is .Some(p) && !(p.mode is .Primary)
+    }
+    if wrong { fail .Argument("read preference in a transaction must be primary") }
+}
+
 priv const ABORT_RETRY_MS: u64 = 2_000
 
 /// Undoes everything in the transaction. Errors don't matter: the server gives up on a
@@ -147,7 +194,7 @@ priv const ABORT_RETRY_MS: u64 = 2_000
 pub fn Session.abort(s: Session) needs { Io } {
     let stage = std.sync.Shared.with_mutex(s.state) { mut state => state.stage }
     if stage is .Running {
-        let (concern, deadline) = (s.client.config.write_concern.clone(), call_deadline(s.client.config.timeout_ms))
+        let (concern, deadline) = (transaction_concern(s), call_deadline(s.client.config.timeout_ms))
         if (try end_transaction(s, "abortTransaction", concern, deadline)) is .Err(e) && (e is .Network { .. } || e.has_label("RetryableWriteError")) {
             // Until the server receives the abort, the transaction keeps its locks.
             end_transaction(s, "abortTransaction", concern, std.num.min(deadline, deadline_after(ABORT_RETRY_MS))) ?? ()
@@ -181,12 +228,14 @@ priv const TRANSACTION_LIMIT_MS: u64 = 120_000
 /// ```
 ///
 /// A failure raised with `?` directly in the block undoes everything too, but isn't tried again.
+///
+/// Options go before the block: `session.with_transaction(options) { s => .. }`.
 @inline
-pub fn Session.with_transaction<T>(s: Session, body: |Session| -> Result<T, Error> from { body } fails E) -> T needs { Io } fails { Error, E } {
+pub fn Session.with_transaction<T>(s: Session, options: TransactionOptions = TransactionOptions {}, body: |Session| -> Result<T, Error> from { body } fails E) -> T needs { Io } fails { Error, E } {
     let until = transaction_limit(s)
     let tries: u64 = 0
     loop {
-        s.begin()?
+        s.begin(options)?
         set_deadline(s, until)
         // Only the invocation that successfully began this attempt owns its cleanup.
         defer finish_attempt(s)
@@ -255,6 +304,8 @@ priv fn end_transaction(s: Session, name: str, concern: WriteConcern, deadline: 
     let body = bson.doc().with(name, 1i32)
     let wanted = internal.command.write_concern(concern)
     if !wanted.is_empty() { body.insert("writeConcern", wanted) }
+    let most = std.sync.Shared.with_mutex(s.state) { mut state => state.options.commit_timeout_ms }
+    if name == "commitTransaction" && most > 0 { body.insert("maxTimeMS", most) }
     let call = Call { database: "admin", body, kind: .End, need: .Write, deadline }
     let reply = run_once(s.client, .Some(s), call)?
     internal.command.check_concern(reply)?
@@ -290,7 +341,7 @@ priv fn dress_for_session(s: Session, call: Call, about: internal.topology.Serve
     let now = std.sys.Clock.now()
     let (state, bump) = std.sync.Shared.with_mutex(s.state) { mut kept =>
         if !(call.kind is .End) && !active(kept.stage) { kept.stage = .Idle }
-        let before = kept
+        let before = kept.clone()
         kept.server.used_ns = now
         let bump = numbered && number is .None && kept.stage == .Idle
         if bump { kept.server.number += 1 }
@@ -305,7 +356,9 @@ priv fn dress_for_session(s: Session, call: Call, about: internal.topology.Serve
         if state.stage == .Begun {
             body.insert("startTransaction", true)
             // The first command carries the read concern of the whole transaction, also if it is a write.
-            let wanted = s.client.config.read_concern
+            // Only `run_command` can bring its own.
+            let wanted = state.options.read_concern ?? s.client.config.read_concern
+            if !(call.kind is .Other) { level = .None }
             if level is .None && !wanted.is_empty() { level = .Some(.Document(bson.doc().with("level", wanted))) }
             add_read_concern(mut body, level, state.operation_time)
         }

@@ -20,29 +20,100 @@ pub fn Database.create_collection(d: Database, name: view str, options: bson.Doc
     manage(d.client, d.session, d.name, d.client.config.write_concern, d.client.config.timeout_ms, move body)?
 }
 
-/// Runs any command on the primary and returns its reply.
+/// Options for [[Client.list_databases]], [[Database.list_collections]] and the methods that return only names.
+pub struct ListOptions {
+    /// List only what matches, such as `{name: "users"}`.
+    pub filter: bson.Document = bson.Document.new(),
+    /// Additional options: `comment`, and `authorizedDatabases` or `authorizedCollections`.
+    pub more: bson.Document = bson.Document.new(),
+}
+
+/// True if the filter looks at nothing but names. The server leaves out everything else before it filters, if only
+/// names are wanted.
+priv fn is_by_name(filter: bson.Document) -> bool { for e in filter.entries() { if e.key != "name" { break false } } else { true } }
+
+/// Options for [[Database.run_command]].
+pub struct CommandOptions {
+    /// Which server runs the command. `.None` is the primary, whatever the client prefers.
+    pub read_preference: Option<ReadPreference> = .None,
+}
+
+/// Options for [[Database.run_cursor_command]].
+pub struct CursorCommandOptions {
+    /// Which server runs the command. `.None` is the primary, whatever the client prefers.
+    pub read_preference: Option<ReadPreference> = .None,
+    /// Documents per round trip after the first one. The command has its own setting for that one.
+    pub batch_size: u32 = 0,
+    /// Goes along with each request for more.
+    pub comment: Option<bson.Value> = .None,
+}
+
+/// The server that a command of the caller's needs.
+priv fn command_need(d: Database, wanted: Option<ReadPreference>) -> internal.topology.Need from {} fails { Error } {
+    internal.command.check_database(d.name)?
+    check_transaction_read(d.session, wanted)?
+    if in_transaction(d.session) { return .Write }
+    if wanted is .Some(p) { return .Read(p.clone()) }
+    if d.client.config.direct { .Read(ReadPreference {}) } else { .Write }
+}
+
+/// Runs any command and returns its reply.
 ///
 /// This is the way to everything that has no method of its own. The command's name must be the
-/// document's first field.
-pub fn Database.run_command(d: Database, body: bson.Document) -> bson.Document from {} needs { Io } fails { Error } {
-    internal.command.check_database(d.name)?
-    let need: internal.topology.Need = if d.client.config.direct { .Read(ReadPreference {}) } else { .Write }
+/// document's first field. It runs on the primary, unless the options say otherwise.
+pub fn Database.run_command(d: Database, body: bson.Document, options: CommandOptions = CommandOptions {}) -> bson.Document from {} needs { Io } fails { Error } {
+    let need = command_need(d, options.read_preference)?
     run_once(d.client, d.session, Call { database: d.name.clone(), body: body.clone(), kind: .Other, need, deadline: call_deadline(d.client.config.timeout_ms) })?
 }
 
+/// Runs any command that answers with a cursor, and returns its results.
+///
+/// The command's name must be the document's first field. Fails with [[Error.Protocol]] if the
+/// command worked but has no cursor.
+pub fn Database.run_cursor_command(d: Database, body: bson.Document, options: CursorCommandOptions = CursorCommandOptions {}) -> Cursor from { d } needs { Io } fails { Error } {
+    let need = command_need(d, options.read_preference)?
+    let timeout_ms = d.client.config.timeout_ms
+    let call = Call { database: d.name.clone(), body: body.clone(), kind: .Other, need, deadline: call_deadline(timeout_ms) }
+    let cursor = query(d.client, d.session, move call, "", timeout_ms, options.batch_size)?
+    cursor.comment = options.comment.clone()
+    cursor
+}
+
+/// Runs an aggregation pipeline that starts without a collection, such as with `$documents`, or
+/// with `$currentOp` in the database `admin`. See [[Collection.aggregate]].
+pub fn Database.aggregate(d: Database, pipeline: Vec<bson.Document>, options: AggregateOptions = AggregateOptions {}) -> Cursor from { d } needs { Io } fails { Error } {
+    let source = Collection { client: d.client, session: d.session, database: d.name.clone(), name: "aggregate" }
+    let call = pipeline_call(source, .Int32(1), pipeline, options)?
+    query(d.client, d.session, move call, r"$cmd.aggregate", d.client.config.timeout_ms, options.batch_size)?
+}
+
+/// The database's collections and views, as the server describes them: with their `name`, `type`,
+/// `options` and `info`.
+pub fn Database.list_collections(d: Database, options: ListOptions = ListOptions {}) -> Vec<bson.Document> from {} needs { Io } fails { Error } {
+    d.listed(options, false)?
+}
+
 /// The names of the database's collections and views.
-pub fn Database.collection_names(d: Database) -> Vec<str> from {} needs { Io } fails { Error } {
+pub fn Database.collection_names(d: Database, options: ListOptions = ListOptions {}) -> Vec<str> from {} needs { Io } fails { Error } {
+    [item.get<str>("name") ?? "" for item in d.listed(options, is_by_name(options.filter))?]
+}
+
+priv fn Database.listed(d: Database, options: ListOptions, name_only: bool) -> Vec<bson.Document> from {} needs { Io } fails { Error } {
     internal.command.check_database(d.name)?
+    check_transaction_read(d.session)?
+    let body = bson.doc().with("listCollections", 1i32).with("cursor", bson.doc())
+    if name_only { body.insert("nameOnly", true) }
+    set(mut body, "filter", options.filter)
+    add_more(mut body, options.more, .ListCollections)?
     let call = Call {
         database: d.name.clone(),
-        body: bson.doc().with("listCollections", 1i32).with("cursor", bson.doc()).with("nameOnly", true),
+        body,
         kind: .Read,
         need: .Read(ReadPreference {}),
         retry: true,
         deadline: call_deadline(d.client.config.timeout_ms),
     }
-    let list = query(d.client, d.session, move call, r"$cmd.listCollections", d.client.config.timeout_ms, 0)?
-    [item.get<str>("name") ?? "" for item in list.all<bson.Document>()?]
+    query(d.client, d.session, move call, r"$cmd.listCollections", d.client.config.timeout_ms, 0)?.all<bson.Document>()?
 }
 
 /// Deletes the database and everything in it.

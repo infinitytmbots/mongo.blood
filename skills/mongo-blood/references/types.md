@@ -56,6 +56,11 @@ pub struct CollectionOptions {
     pub timeout_ms: Option<u64> = .None,
 }
 
+pub struct CommandOptions {
+    /// Which server runs the command. `.None` is the primary, whatever the client prefers.
+    pub read_preference: Option<ReadPreference> = .None,
+}
+
 @derive(Copy, Eq, Show)
 pub enum Compressor { Snappy, Zlib, Zstd }
 
@@ -127,6 +132,15 @@ pub struct Credentials {
     pub mechanism: Option<Mechanism> = .None,
 }
 
+pub struct CursorCommandOptions {
+    /// Which server runs the command. `.None` is the primary, whatever the client prefers.
+    pub read_preference: Option<ReadPreference> = .None,
+    /// Documents per round trip after the first one. The command has its own setting for that one.
+    pub batch_size: u32 = 0,
+    /// Goes along with each request for more.
+    pub comment: Option<bson.Value> = .None,
+}
+
 pub struct DeleteOptions {
     /// Additional options: `collation`, `hint`, `comment` and `let`.
     pub more: bson.Document = bson.Document.new(),
@@ -146,12 +160,12 @@ pub enum Error {
     /// An argument the server would refuse or misread, such as an update without operators.
     Argument(str),
     /// The connection couldn't be opened, or broke. `sent` is true if the command may have reached
-    /// the server, and so may have run.
-    Network { address: str, reason: str, sent: bool },
+    /// the server, and so may have run. For `labels`, see Error.has_label.
+    Network { address: str, reason: str, sent: bool, labels: Vec<str> = [] },
     /// Time ran out. `sent` is true if the command may have reached the server, and so may have run.
     Timeout { doing: str, sent: bool },
     /// No server that can take the operation was found in time.
-    NoServer { reason: str },
+    NoServer { reason: str, labels: Vec<str> = [] },
     /// The commit may have succeeded. Retry commit on the same session before doing other work.
     UnknownCommit(str),
     /// TLS refused the server, or the server refused TLS. Nothing was sent.
@@ -231,6 +245,13 @@ pub struct InsertOptions {
     pub more: bson.Document = bson.Document.new(),
 }
 
+pub struct ListOptions {
+    /// List only what matches, such as `{name: "users"}`.
+    pub filter: bson.Document = bson.Document.new(),
+    /// Additional options: `comment`, and `authorizedDatabases` or `authorizedCollections`.
+    pub more: bson.Document = bson.Document.new(),
+}
+
 @derive(Copy, Eq, Show)
 pub enum Mechanism {
     ScramSha256,
@@ -266,10 +287,28 @@ pub struct ServerError {
     /// The code's name, such as `Unauthorized`. Empty if the server didn't send it.
     pub name: str,
     pub message: str,
-    /// The server's `errInfo`, or `keyPattern` and `keyValue` for a duplicate key.
+    /// The server's `errInfo`, `keyPattern` and `keyValue` for a duplicate key, or `violations` for an
+    /// index that can't become unique.
     pub details: bson.Document = bson.Document.new(),
     /// Labels such as `TransientTransactionError`.
     pub labels: Vec<str> = [],
+}
+
+pub struct SessionOptions {
+    /// For the session's transactions, unless one has its own.
+    pub transaction: TransactionOptions = TransactionOptions {},
+}
+
+pub struct TransactionOptions {
+    /// What the transaction's reads see, such as `snapshot` or `majority`. A collection's own read concern doesn't count.
+    pub read_concern: Option<str> = .None,
+    /// How widely the commit has to be confirmed. The writes before it have no write concern of their own.
+    pub write_concern: Option<WriteConcern> = .None,
+    /// MongoDB reads only from the primary in a transaction, so reads fail with any other mode. Without this
+    /// option they use the primary, also if the client or collection prefers another server.
+    pub read_preference: Option<ReadPreference> = .None,
+    /// How long the server may take for the commit. 0 sets no limit.
+    pub commit_timeout_ms: u64 = 0,
 }
 
 pub struct UpdateOptions {

@@ -1,12 +1,12 @@
 ---
 title: Change streams
-description: "Watch a MongoDB collection or database for live changes in Blood, filter events, and resume after a restart."
+description: "Watch a MongoDB collection, database or cluster for live changes in Blood, filter events, and resume after a restart."
 nav_order: 5
 ---
 
 # Change streams
 
-`watch` reports changes to a collection or a whole database as they happen. It needs a replica set or a sharded cluster.
+`watch` reports changes to a collection, a database or the whole cluster as they happen. It needs a replica set or a sharded cluster.
 
 ```rust
 fn next_sale(client: mongo.Client, after: Option<bson.Document>) -> Option<bson.Document> needs { mongo.Io } fails { mongo.Error } {
@@ -19,6 +19,16 @@ fn next_sale(client: mongo.Client, after: Option<bson.Document>) -> Option<bson.
 ```
 
 `.None` means no event arrived during the wait. For a resumable error, `next` attempts to reopen the cursor once in that call. If that fails, the caller receives the error.
+
+`client.watch` covers all databases but `admin`, `config` and `local`. The login needs the right to watch all of them.
+
+```rust
+fn next_anywhere(client: mongo.Client) -> Option<bson.Document> needs { mongo.Io } fails { mongo.Error } {
+    let stream = client.watch([])?
+    defer stream.close()
+    stream.next<bson.Document>(5_000)?
+}
+```
 
 ## Choose what to see
 

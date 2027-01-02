@@ -56,5 +56,13 @@ If a batch stops partway through, inspect `Error.Write`. Its `result` counts com
 
 The driver can retry an eligible read or acknowledged write once. Retrying a sent write requires server support. Multi-document updates and deletes are ineligible. Set `retryReads=false` or `retryWrites=false` to disable the corresponding retries. [Transactions](transactions.html) have separate retry rules.
 
+In your own retry loop, `e.has_label(..)` says what can be repeated. The labels are those of other MongoDB drivers, also for connection errors:
+
+| Label | What to repeat |
+|---|---|
+| `TransientTransactionError` | The whole transaction |
+| `UnknownTransactionCommitResult` | The commit, in the same session |
+| `RetryableWriteError` | Usually nothing. The driver repeats such a write once by itself, if there is a server and time left for it. Check `is_outcome_unknown()` before you do it again. |
+
 {: .note }
 > Errors from the server can contain data, such as the value of a duplicate key. Don't show them to your users.
