@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.4.0
+
+Ordinary work no longer needs `run_command`. Calls written for 0.3 still compile. Patterns that name all fields of `Error.Network` or `Error.NoServer` need `..`, because both have `labels` now.
+
+Databases and collections:
+
+- `Client.list_databases` and `Database.list_collections` return the server's details. They and the methods for names take a `filter` and the `authorized..` options.
+- `Collection.rename`, `Collection.modify` and `Collection.drop_all_indexes`.
+- `Database.aggregate` runs pipelines without a collection, such as `$currentOp` and `$documents`.
+- `Client.watch` watches the whole cluster.
+- `Database.run_cursor_command` reads the results of any command that answers with a cursor. It and `run_command` take a `read_preference`.
+
+[Transactions](docs/transactions.md#options):
+
+- `Session.begin`, `Session.with_transaction` and `Client.start_session` take a read concern, a write concern, a read preference and a time limit for the commit.
+- **Changed:** a collection's own read concern no longer applies to a transaction that starts with it, as in other drivers. Use `TransactionOptions.read_concern`.
+
+Errors:
+
+- Connection errors have the labels of other drivers: `TransientTransactionError` in a transaction, and `RetryableWriteError` for a write that the driver has repeated.
+- `ServerError.details` has the `violations` that keep an index from becoming unique.
+
+Fixed, after the first tests on Atlas:
+
+- A server that answered slowly once could be marked as unreachable, which closed its idle connections. Now it is asked again a second later. A primary that hangs is still noticed as fast as before.
+- `Client.start_session` failed with `Error.Unsupported` if the connection to the only known server had just broken.
+
+Testing and documentation:
+
+- The driver passes 79.6% of MongoDB's specification tests on MongoDB 8.0, up from 70.8%.
+- The live tests also run on Atlas's shared tier, and leave out what it refuses.
+
 ## 0.3.1
 
 For Blood 0.0.30, which refuses the code of 0.3.0. Calls written for 0.3.0 still compile. Two rare things don't: implicit copies of a `BulkOptions`, and patterns that name all fields of a `Write` without `..`.
