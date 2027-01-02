@@ -6,7 +6,9 @@ nav_order: 8
 
 # Security and limits
 
-CI tests MongoDB 7.0, 8.0, 8.3 and 9.0: replica sets with injected failures, compression and failover, a standalone server with TLS and SCRAM, and MongoDB's shared driver tests. The wire version check rejects servers older than 4.2. Atlas and sharded deployments remain unverified.
+CI tests MongoDB 7.0, 8.0, 8.3 and 9.0: replica sets with injected failures, compression and failover, a standalone server with TLS and SCRAM, and MongoDB's shared driver tests. The wire version check rejects servers older than 4.2. A MongoDB 8.0 cluster on Atlas's shared tier passed the same tests of the whole client by hand, apart from what that tier refuses. Failover on Atlas and sharded deployments remain unverified.
+
+Atlas's smaller tiers refuse some operations that other servers allow, such as `$where`. They also refuse variables from `let` in updates, with the code 8000.
 
 ## Security
 

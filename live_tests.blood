@@ -2,7 +2,8 @@
 ///
 /// Set `MONGO_TEST_URL` to a server these tests may write to: they create and drop the databases
 /// `blood_mongo_test`, `blood_mongo_names` and `blood_mongo_manage`. Without it, they do nothing. Tests
-/// that need a replica set skip themselves on a standalone server.
+/// that need a replica set skip themselves on a standalone server, and what the smaller tiers of
+/// Atlas refuse is left out there.
 namespace mongo.tests
 
 priv const TEST_DB: str = "blood_mongo_test"
@@ -60,6 +61,17 @@ test "live: insert, find, update and delete" {
 }
 
 priv fn failure_of<T>(r: Result<T, mongo.Error>) -> mongo.Error { if r is .Err(e) { e.clone() } else { mongo.Error.Closed("it succeeded") } }
+
+/// True if Atlas refuses something on this cluster's tier that other servers do.
+priv fn is_atlas_limit(e: mongo.Error) -> bool { e.code() == .Some(8000) }
+
+/// Whether the server runs JavaScript, which these tests use to make a query slow.
+priv fn has_javascript(c: mongo.Collection) -> bool needs { mongo.Io } fails { mongo.Error } {
+    match (try { c.find(bson.doc().with(r"$where", "true"))?.all<bson.Document>()? }) {
+        .Ok(_) => true,
+        .Err(e) => if is_atlas_limit(e) { false } else { fail e.clone() },
+    }
+}
 
 /// Reads five documents of many, and returns them with the id the server knows the cursor by.
 priv fn first_five(numbers: mongo.Collection) -> (Vec<i32>, i64) needs { mongo.Io } fails { mongo.Error, bson.Error } {
@@ -220,15 +232,19 @@ priv fn count_together(url: str) -> i32 needs { mongo.Io, std.tasks.Tasks } fail
     let d: Option<bson.Document> = counter.find_one(bson.doc())?
     counter.drop()?
     counter.insert_one(bson.doc())?
-    let patient = std.tasks.par_map([0u64, 1, 2, 3, 4, 5].to_vec(), { _i => slow_reads(counter) })
+    let slow_tasks: Vec<u64> = if has_javascript(counter)? { [0, 1, 2, 3, 4, 5] } else { [] }
+    let patient = std.tasks.par_map(slow_tasks, { _i => slow_reads(counter) })
     counter.drop()?
-    // Nothing was wrong with the server, so its connections must not have been thrown away.
+    // Nothing was wrong with the primary, so its connections must not have been thrown away. The
+    // client may not have reached the others yet.
     let cleared = std.sync.Shared.with_mutex(client.state) { mut s =>
         let n: u64 = 0
-        for server in s.topology.servers() { n += server.generation }
+        for server in s.topology.servers() { if server.kind is .Primary | .Standalone { n += server.generation } }
         n
     }
-    if fine.contains(false) || patient.contains(false) || cleared != 0 { -1 } else { (d ?? bson.doc()).get<i32>("n")? }
+    // The small tiers of Atlas can keep a busy client waiting for longer than this short heartbeat allows.
+    let dropped = cleared != 0 && !patient.is_empty()
+    if fine.contains(false) || patient.contains(false) || dropped { -1 } else { (d ?? bson.doc()).get<i32>("n")? }
 }
 
 test "live: tasks share one client and its pool" {
@@ -258,6 +274,7 @@ test "live: unacknowledged writes, concerns and time limits" {
         log.insert_one(bson.doc().with("a", 2i32))?
         assert log.count_documents(bson.doc())? == 2
 
+        if !has_javascript(log)? { log.drop()?; return }
         log.options.timeout_ms = .Some(200)
         let slow = bson.doc().with(r"$where", "sleep(2000) || true")
         let started = std.sys.Clock.now()
@@ -537,7 +554,11 @@ test "live: reads can go to a secondary, and writes survive a new primary" {
         assert copy.find(bson.doc())?.all<bson.Document>()?.len() == 10
 
         // The primary refuses the next write, so the client has to find the new one.
-        let _ = try client.database("admin").run_command(bson.doc().with("replSetStepDown", 10i32).with("force", true))
+        let down = try client.database("admin").run_command(bson.doc().with("replSetStepDown", 10i32).with("force", true))
+        if down is .Err(e) && is_atlas_limit(e) && std.sys.Env.var("MONGO_TEST_REQUIRE_FAILOVER") is .None {
+            log.drop()?
+            return
+        }
         log.options.write_concern = .Some(mongo.WriteConcern { w: .Some(.Majority) })
         for i in 10i32..30 { log.insert_one(bson.doc().with("_id", i))? }
         assert log.count_documents(bson.doc())? == 30
@@ -589,6 +610,10 @@ test "live: every operation takes the server's other options" {
         // Every command of a bulk write gets only the options that the server knows for it.
         let variables = bson.doc().with("wanted", "Bo")
         let is_wanted = bson.doc().with(r"$expr", bson.doc().with(r"$eq", bson.array([r"$name", r"$$wanted"])))
+        // Atlas checks the quota of its smaller tiers with a query that lacks the variables of `let`.
+        let counted = try people.update_many(is_wanted, bson.doc().with(r"$set", bson.doc().with("old", 0i32)), mongo.UpdateOptions { more: bson.doc().with("let", variables.clone()).with("bypassDocumentValidation", true) })
+        if counted is .Err(e) && is_atlas_limit(e) { people.drop()?; return }
+        assert counted?.matched == 2
         let done = people.bulk_write([
             .Insert(bson.doc().with("n", "text").with("name", "Cy")),
             .UpdateMany { filter: is_wanted.clone(), pipeline: [bson.doc().with(r"$set", bson.doc().with("old", r"$n"))] },

@@ -7,7 +7,7 @@ MongoDB driver for [Blood](https://blood-lang.org/). A single `mongo.Client` sha
 > [!WARNING]
 > **Not for production yet.** The driver relies on the unaudited TLS and cryptography in Blood 0.0.30 for encryption and authentication.
 
-Tested with MongoDB 7.0, 8.0, 8.3 and 9.0 on standalone servers and replica sets, including MongoDB's [shared driver tests](#testing). Atlas and sharded deployments remain unverified. [See the limits](#limits).
+Tested with MongoDB 7.0, 8.0, 8.3 and 9.0 on standalone servers and replica sets, including MongoDB's [shared driver tests](#testing). Tested by hand on Atlas's shared tier. Sharded deployments remain unverified. [See the limits](#limits).
 
 ## Get started
 
