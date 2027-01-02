@@ -211,6 +211,11 @@ pub fn Topology.session_minutes(t: Topology) -> Option<i64> {
     least
 }
 
+/// True if a server with data has no sessions. While none is known, as after a broken connection, that is open.
+pub fn Topology.lacks_sessions(t: Topology) -> bool {
+    for s in t.servers { if s.has_data() && s.session_minutes is .None { break true } } else { false }
+}
+
 priv fn index_in(servers: Vec<Server>, address: mongo.Address) -> Option<u64> {
     for i in 0..servers.len() { if servers[i].address == address { return .Some(i) } }
     .None

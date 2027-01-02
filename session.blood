@@ -105,8 +105,8 @@ pub struct Session {
 
 /// Starts a session. Fails with [[Error.Unsupported]] if the servers have none.
 pub fn Client.start_session(c: Client, options: SessionOptions = SessionOptions {}) -> Session from { c } needs { std.sys.Clock, std.sys.Random } fails { Error } {
-    let supported = std.sync.Shared.with_mutex(c.state) { mut s => s.topology.session_minutes() is .Some(_) }
-    if !supported { fail .Unsupported("sessions on this server") }
+    let lacking = std.sync.Shared.with_mutex(c.state) { mut s => s.topology.lacks_sessions() }
+    if lacking { fail .Unsupported("sessions on this server") }
     let state = SessionState { server: take_session(c)?, stage: .Idle, operation_time: .None }
     Session { client: c, defaults: options.transaction.clone(), state: std.sync.Shared.new_mutex(state) }
 }

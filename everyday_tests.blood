@@ -168,3 +168,16 @@ test "a transaction refuses options that can't work" {
         assert [s.name() for s in fake.sent()] == ["insert", "commitTransaction"]
     }
 }
+
+test "a session can start right after a connection broke" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        fake.reply("update", .Disconnect)
+        let change = bson.doc().with(r"$set", bson.doc().with("a", 1i32))
+        assert (try fake.client().collection("app", "pets").update_many(bson.doc(), change)) is .Err(.Network { .. })
+        let session = fake.client().start_session()?
+        defer session.close()
+        assert session.with_transaction { s => try hire(s) }? == 7
+    }
+}
