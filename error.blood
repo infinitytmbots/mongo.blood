@@ -173,7 +173,7 @@ priv fn with_label(move e: Error, label: str) -> Error {
 ///
 /// - `TransientTransactionError`: the whole transaction, from `begin`.
 /// - `UnknownTransactionCommitResult`: the commit, in the same session.
-/// - `RetryableWriteError`: a write that the server can recognize. The driver has done that once already.
+/// - `RetryableWriteError`: a write that the driver repeats once by itself, if there is a server and time left for it.
 pub fn Error.has_label(e: Error, label: str) -> bool {
     match e {
         .UnknownCommit(_) => label == "UnknownTransactionCommitResult" || label == "RetryableWriteError",

@@ -19,7 +19,7 @@ Databases and collections:
 
 Errors:
 
-- Connection errors have the labels of other drivers: `TransientTransactionError` in a transaction, and `RetryableWriteError` for a write that the driver has repeated.
+- Connection errors have the labels of other drivers: `TransientTransactionError` in a transaction, and `RetryableWriteError` for a write that the driver may repeat.
 - `ServerError.details` has the `violations` that keep an index from becoming unique.
 
 Fixed, after the first tests on Atlas:

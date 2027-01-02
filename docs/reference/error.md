@@ -91,7 +91,7 @@ True when the driver or server attached `label`. These say what can be repeated:
 
 - `TransientTransactionError`: the whole transaction, from `begin`.
 - `UnknownTransactionCommitResult`: the commit, in the same session.
-- `RetryableWriteError`: a write that the server can recognize. The driver has done that once already.
+- `RetryableWriteError`: a write that the driver repeats once by itself, if there is a server and time left for it.
 
 <h2 id="servererror">ServerError</h2>
 

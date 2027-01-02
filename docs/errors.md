@@ -62,7 +62,7 @@ In your own retry loop, `e.has_label(..)` says what can be repeated. The labels 
 |---|---|
 | `TransientTransactionError` | The whole transaction |
 | `UnknownTransactionCommitResult` | The commit, in the same session |
-| `RetryableWriteError` | The driver has already repeated this write once. Check `is_outcome_unknown()` before you do it again. |
+| `RetryableWriteError` | Usually nothing. The driver repeats such a write once by itself, if there is a server and time left for it. Check `is_outcome_unknown()` before you do it again. |
 
 {: .note }
 > Errors from the server can contain data, such as the value of a duplicate key. Don't show them to your users.
