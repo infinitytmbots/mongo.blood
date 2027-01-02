@@ -85,7 +85,7 @@ change() {
         )
     done
     for file in $MENTIONS $(git ls-files '*package.blood' workspace.blood); do
-        perl -pi -e 's/(?<![\d.])\Q$ENV{PIN}\E(?!\d)/$ENV{NEWEST}/g' "$file"
+        perl -pi -e 's/(?<![\d.])\Q$ENV{PIN}\E(?![\d.]*\d)/$ENV{NEWEST}/g' "$file"
     done
     for project in $PROJECTS; do
         # It fixes only some of what it finds, and nothing in code that doesn't compile. The tests show the rest.
@@ -98,7 +98,7 @@ change() {
 
 # A file from stdin without what every new Blood changes: its number, and the commit and hash of its own packages.
 without_blood() {
-    perl -0pe 's/(?<![\d.])(?:\Q$ENV{PIN}\E|\Q$ENV{NEWEST}\E)(?!\d)/BLOOD/g;
+    perl -0pe 's/(?<![\d.])(?:\Q$ENV{PIN}\E|\Q$ENV{NEWEST}\E)(?![\d.]*\d)/BLOOD/g;
         s{(url: "https://github\.com/anomalyco/blood\.git"\s+version: "[^"]*"\s+ref: "refs/tags/vBLOOD"\s+commit: )"\w+"(\s+hash: )"[\w:]+"}{$1$2}g'
 }
 

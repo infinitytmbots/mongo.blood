@@ -88,11 +88,12 @@ MOCK
 chmod +x ../bin/blood
 mkdir -p tools/api
 echo 'Package { name: "api" }' > tools/api/package.blood
-echo "Blood 0.0.9" | tee guide.md > written.txt
+echo "Not 0.0.9.1, but Blood 0.0.9." | tee guide.md > written.txt
 git add .
 git -c user.name=Test -c user.email=test@example.invalid commit -qm pages
 PROJECTS=. MENTIONS=guide.md bash "$script" change > ../change.log 2>&1 || fail "the change failed: $(cat ../change.log)"
-grep -q "^+Blood $NEWEST" ../update/changes.patch && [[ "$(cat written.txt)" == "Blood $NEWEST" ]] || fail "left written pages behind"
+[[ "$(cat guide.md)" == "Not 0.0.9.1, but Blood $NEWEST." ]] || fail "changed the wrong versions"
+grep -Fq "+$(cat guide.md)" ../update/changes.patch && cmp -s guide.md written.txt || fail "left written pages behind"
 
 # An update of nothing but Blood gets a new version, and its pull request says so.
 git init -q -b main ../package
