@@ -225,6 +225,7 @@ priv fn count_together(url: str) -> i32 needs { mongo.Io, std.tasks.Tasks } fail
     config.heartbeat_ms = 500
     let client = mongo.Client.connect_with(config)?
     defer client.close()
+    let primary = std.sync.Shared.with_mutex(client.state) { mut s => s.topology.servers()[s.topology.select(.Write, 0)[0]].address.clone() }
     let counter = client.collection(TEST_DB, "tasks")
     counter.drop()?
     counter.insert_one(bson.doc().with("_id", 1i32).with("n", 0i32))?
@@ -237,11 +238,7 @@ priv fn count_together(url: str) -> i32 needs { mongo.Io, std.tasks.Tasks } fail
     counter.drop()?
     // Nothing was wrong with the primary, so its connections must not have been thrown away. The
     // client may not have reached the others yet.
-    let cleared = std.sync.Shared.with_mutex(client.state) { mut s =>
-        let n: u64 = 0
-        for server in s.topology.servers() { if server.kind is .Primary | .Standalone { n += server.generation } }
-        n
-    }
+    let cleared = std.sync.Shared.with_mutex(client.state) { mut s => s.topology.generation(primary) }
     // The small tiers of Atlas can keep a busy client waiting for longer than this short heartbeat allows.
     let dropped = cleared != 0 && !patient.is_empty()
     if fine.contains(false) || patient.contains(false) || dropped { -1 } else { (d ?? bson.doc()).get<i32>("n")? }
@@ -609,20 +606,23 @@ test "live: every operation takes the server's other options" {
         let unchecked = mongo.InsertOptions { ordered: false, more: bson.doc().with("bypassDocumentValidation", true).with("comment", "import") }
         people.insert_many([bson.doc().with("n", "text").with("name", "Bo"), bson.doc().with("n", 5i32).with("name", "Bo")], unchecked)?
         // Every command of a bulk write gets only the options that the server knows for it.
-        let variables = bson.doc().with("wanted", "Bo")
+        let variables = bson.doc().with("let", bson.doc().with("wanted", "Bo"))
         let is_wanted = bson.doc().with(r"$expr", bson.doc().with(r"$eq", bson.array([r"$name", r"$$wanted"])))
-        // Atlas checks the quota of its smaller tiers with a query that lacks the variables of `let`.
-        let counted = try people.update_many(is_wanted, bson.doc().with(r"$set", bson.doc().with("old", 0i32)), mongo.UpdateOptions { more: bson.doc().with("let", variables.clone()).with("bypassDocumentValidation", true) })
-        if counted is .Err(e) && is_atlas_limit(e) { people.drop()?; return }
-        assert counted?.matched == 2
+        let age = bson.doc().with(r"$set", bson.doc().with("old", 0i32))
+        // Atlas checks the quota of its smaller tiers with a query that lacks the variables of `let`. There, the rest goes without them.
+        if (try people.update_many(is_wanted, age, mongo.UpdateOptions { more: variables.clone().with("bypassDocumentValidation", true) })) is .Err(e) && is_atlas_limit(e) {
+            variables = bson.doc()
+            is_wanted = bson.doc().with("name", "Bo")
+        }
+        assert people.update_many(is_wanted, age, mongo.UpdateOptions { more: variables.clone().with("bypassDocumentValidation", true) })?.matched == 2
         let done = people.bulk_write([
             .Insert(bson.doc().with("n", "text").with("name", "Cy")),
             .UpdateMany { filter: is_wanted.clone(), pipeline: [bson.doc().with(r"$set", bson.doc().with("old", r"$n"))] },
             .ReplaceOne { filter: ada.clone(), replacement: bson.doc().with("n", 9i32).with("name", "ada"), more: any_case.clone() },
             .DeleteOne { filter: is_wanted.clone() },
-        ], mongo.BulkOptions { more: bson.doc().with("let", variables.clone()).with("bypassDocumentValidation", true).with("comment", "bulk") })?
+        ], mongo.BulkOptions { more: variables.clone().with("bypassDocumentValidation", true).with("comment", "bulk") })?
         assert done.inserted == 1 && done.matched == 3 && done.deleted == 1
-        assert people.delete_many(is_wanted, mongo.DeleteOptions { more: bson.doc().with("let", variables) })? == 1
+        assert people.delete_many(is_wanted, mongo.DeleteOptions { more: variables })? == 1
         assert people.delete_one(ada)? == 0 && people.delete_many(ada, mongo.DeleteOptions { more: noted })? == 2
         people.drop()?
     }
