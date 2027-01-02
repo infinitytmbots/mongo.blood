@@ -16,7 +16,7 @@
       ],
       "path": "crud",
       "status": "supported",
-      "min_passed": 276
+      "min_passed": 284
     },
     {
       "id": "retryable-reads",
@@ -27,7 +27,7 @@
       ],
       "path": "retryable-reads",
       "status": "supported",
-      "min_passed": 200
+      "min_passed": 294
     },
     {
       "id": "retryable-writes",
@@ -38,7 +38,7 @@
       ],
       "path": "retryable-writes",
       "status": "supported",
-      "min_passed": 100
+      "min_passed": 111
     },
     {
       "id": "transactions",
@@ -49,7 +49,7 @@
       ],
       "path": "transactions",
       "status": "supported",
-      "min_passed": 84
+      "min_passed": 145
     },
     {
       "id": "transactions-convenient-api",
@@ -60,7 +60,7 @@
       ],
       "path": "transactions-convenient-api",
       "status": "supported",
-      "min_passed": 23
+      "min_passed": 29
     },
     {
       "id": "sessions",
@@ -82,7 +82,7 @@
       ],
       "path": "change-streams",
       "status": "supported",
-      "min_passed": 59
+      "min_passed": 65
     },
     {
       "id": "read-write-concern",
@@ -94,7 +94,7 @@
       ],
       "path": "read-write-concern",
       "status": "supported",
-      "min_passed": 28
+      "min_passed": 30
     },
     {
       "id": "collection-management",
@@ -105,7 +105,7 @@
       ],
       "path": "collection-management",
       "status": "supported",
-      "min_passed": 6
+      "min_passed": 9
     },
     {
       "id": "run-command",
@@ -116,7 +116,7 @@
       ],
       "path": "run-command",
       "status": "supported",
-      "min_passed": 7
+      "min_passed": 14
     },
     {
       "id": "causal-consistency",
@@ -127,7 +127,7 @@
       ],
       "path": "causal-consistency",
       "status": "supported",
-      "min_passed": 15
+      "min_passed": 16
     },
     {
       "id": "connection-string",
@@ -397,12 +397,6 @@
       "reason": "aggregations that write always use the primary"
     },
     {
-      "file": "-serverErrors.json",
-      "case": "two connection failures",
-      "failure": "no label RetryableWriteError",
-      "reason": "is_outcome_unknown reports an uncertain write instead of a label"
-    },
-    {
       "file": "bulkWrite.json",
       "case": "First insertOne is never committed",
       "failure": "the result is missing",
@@ -455,45 +449,16 @@
       "reason": "the overload labels of MongoDB 9 aren't supported"
     },
     {
-      "file": "error-labels",
+      "file": "error-labels-blockConnection.json",
       "case": "CommitResult labels to connection errors",
-      "failure": "no label RetryableWriteError",
-      "reason": "connection errors carry no labels, and with_transaction checks their kind"
-    },
-    {
-      "file": "error-labels.json",
-      "case": "add TransientTransactionError label to connection",
-      "failure": "no label TransientTransactionError",
-      "reason": "connection errors carry no labels, and with_transaction checks their kind"
-    },
-    {
-      "file": "do-not-retry-read-in-transaction.json",
-      "failure": "no label TransientTransactionError",
-      "reason": "connection errors carry no labels, and with_transaction checks their kind"
-    },
-    {
-      "file": "retryable-writes.json",
-      "case": "writes are not retried",
-      "failure": "no label TransientTransactionError",
-      "reason": "connection errors carry no labels, and with_transaction checks their kind"
-    },
-    {
-      "file": "retryable-commit.json",
-      "case": "fails after two errors",
-      "failure": "no label RetryableWriteError",
-      "reason": "connection errors carry no labels, and with_transaction checks their kind"
-    },
-    {
-      "file": "read-concern.json",
-      "case": "ignores collection readConcern",
-      "failure": ".readConcern is there",
-      "reason": "transactions accept the collection's read concern, because they have no options"
+      "failure": "timed out waiting",
+      "reason": "socketTimeoutMS limits the whole operation, so a slow commit leaves no time for its second try"
     },
     {
       "file": "transaction-options.json",
-      "case": "readPreference inherited",
+      "case": "readPreference inherited from client",
       "failure": "find should have failed",
-      "reason": "reads in a transaction always use the primary"
+      "reason": "a read preference inherited from the client doesn't make a transaction's reads fail: they use the primary"
     },
     {
       "file": "change-streams-resume-errorLabels.json",
