@@ -61,10 +61,18 @@ pub fn Client.collection(c: Client, database: view str, name: view str) -> Colle
 
 A collection on the server. It doesn't have to exist yet: the first write creates it.
 
+<h2 id="client-list-databases">Client.list_databases</h2>
+
+```rust
+pub fn Client.list_databases(c: Client, options: ListOptions = ListOptions {}) -> Vec<bson.Document> from {} needs { Io } fails { Error }
+```
+
+The databases the login may see, as the server describes them: with their `name`, `sizeOnDisk` and `empty`.
+
 <h2 id="client-database-names">Client.database_names</h2>
 
 ```rust
-pub fn Client.database_names(c: Client) -> Vec<str> needs { Io } fails { Error }
+pub fn Client.database_names(c: Client, options: ListOptions = ListOptions {}) -> Vec<str> from {} needs { Io } fails { Error }
 ```
 
 The names of all databases the login may see.

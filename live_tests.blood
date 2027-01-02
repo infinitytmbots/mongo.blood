@@ -1,8 +1,8 @@
 /// The whole client against a real server.
 ///
-/// Set `MONGO_TEST_URL` to a server these tests may write to: they create and drop the database
-/// `blood_mongo_test`. Without it, they do nothing. Tests that need a replica set skip themselves
-/// on a standalone server.
+/// Set `MONGO_TEST_URL` to a server these tests may write to: they create and drop the databases
+/// `blood_mongo_test`, `blood_mongo_names` and `blood_mongo_manage`. Without it, they do nothing. Tests
+/// that need a replica set skip themselves on a standalone server.
 namespace mongo.tests
 
 priv const TEST_DB: str = "blood_mongo_test"
@@ -292,6 +292,39 @@ test "live: names of databases and collections" {
         assert names == ["one", "two"] && client.database_names()?.contains("blood_mongo_names")
         db.drop()?
         assert !client.database_names()?.contains("blood_mongo_names")
+    }
+}
+
+test "live: databases and collections can be listed, renamed and modified" {
+    provide { std.sys.Host, tls.Unaudited } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        let db = client.database("blood_mongo_manage")
+        db.drop()?
+        let pets = db.collection("pets")
+        pets.insert_many([bson.doc().with("_id", 1i32).with("name", "Rex"), bson.doc().with("_id", 2i32).with("name", "Bo")])?
+        db.create_collection("dogs", bson.doc().with("viewOn", "pets").with("pipeline", bson.array<bson.Document>([])))?
+        let here = mongo.ListOptions { filter: bson.doc().with("name", "blood_mongo_manage") }
+        let found = client.list_databases(here)?
+        assert found.len() == 1 && !found[0].get<bool>("empty")? && client.database_names(here)? == ["blood_mongo_manage"]
+        let views = mongo.ListOptions { filter: bson.doc().with("type", "view"), more: bson.doc().with("authorizedCollections", true) }
+        assert db.collection_names(views)? == ["dogs"]
+        assert db.list_collections(views)?[0].get<bson.Document>("options")?.get<str>("viewOn")? == "pets"
+
+        pets.create_index(bson.doc().with("name", 1i32))?
+        pets.create_index(bson.doc().with("name", -1i32))?
+        pets.drop_all_indexes()?
+        assert [i.get<str>("name")? for i in pets.list_indexes()?] == ["_id_"]
+        pets.modify(bson.doc().with("validator", bson.doc().with("name", bson.doc().with(r"$type", "string"))))?
+        assert (try pets.insert_one(bson.doc().with("name", 7i32))) is .Err(.Write(_))
+
+        pets.rename("animals")?
+        db.collection("other").insert_one(bson.doc())?
+        assert failure_of(try db.collection("other").rename("animals")).code() == .Some(48)
+        assert db.collection("animals").count_documents(bson.doc())? == 2
+        db.collection("other").rename("animals", true)?
+        assert db.collection("animals").count_documents(bson.doc())? == 1
+        db.drop()?
     }
 }
 

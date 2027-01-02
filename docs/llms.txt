@@ -10,7 +10,7 @@ Everything in one file: https://mongo.bloodpkgs.org/llms-full.txt
 
 - [Get started](https://mongo.bloodpkgs.org/): Install the MongoDB driver for the Blood programming language, connect to a server, and insert and find your first document.
 - [Connect](https://mongo.bloodpkgs.org/connect.html): Connect Blood to MongoDB: connection strings, TLS, connection pooling, time limits, compression and every supported option.
-- [Read and write](https://mongo.bloodpkgs.org/read-and-write.html): Find, insert, update, upsert, bulk write, aggregate and index MongoDB documents from Blood, with your own structs.
+- [Read and write](https://mongo.bloodpkgs.org/read-and-write.html): Find, insert, update, upsert, bulk write, aggregate and index MongoDB documents from Blood, and manage databases and collections.
 - [Transactions](https://mongo.bloodpkgs.org/transactions.html): Run a MongoDB transaction in Blood and distinguish a retry of the whole transaction from a retry of its commit.
 - [Change streams](https://mongo.bloodpkgs.org/change-streams.html): Watch a MongoDB collection or database for live changes in Blood, filter events, and resume after a restart.
 - [Errors](https://mongo.bloodpkgs.org/errors.html): What each mongo.Error means in Blood, how to spot duplicate keys, and which MongoDB operations are retried.
@@ -25,7 +25,7 @@ Everything in one file: https://mongo.bloodpkgs.org/llms-full.txt
 - [Collection](https://mongo.bloodpkgs.org/reference/collection.html): mongo.Collection in Blood: a collection of documents.
 - [Config](https://mongo.bloodpkgs.org/reference/config.html): mongo.Config in Blood: everything a Client can be told.
 - [Cursor](https://mongo.bloodpkgs.org/reference/cursor.html): mongo.Cursor in Blood: the documents a query found, fetched a batch at a time.
-- [Database](https://mongo.bloodpkgs.org/reference/database.html): Reference for mongo in Blood: Database.collection, Database.create_collection, Database.run_command, Database.collection_names, Database.drop, Database.watch.
+- [Database](https://mongo.bloodpkgs.org/reference/database.html): Reference for mongo in Blood: Database.collection, Database.create_collection, Database.run_command, Database.list_collections, Database.collection_names, Database.drop.
 - [Error](https://mongo.bloodpkgs.org/reference/error.html): mongo.Error in Blood: every failure in this package.
 - [Fake](https://mongo.bloodpkgs.org/reference/fake.html): mongo.Fake in Blood: a server that answers what you tell it to, and remembers what it was asked.
 - [Session](https://mongo.bloodpkgs.org/reference/session.html): mongo.Session in Blood: operations that see each other's effects, and that can form a transaction.

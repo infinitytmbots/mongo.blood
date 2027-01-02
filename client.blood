@@ -109,19 +109,31 @@ pub fn Client.collection(c: Client, database: view str, name: view str) -> Colle
     Collection { client: c, session: .None, database: database.to_owned(), name: name.to_owned() }
 }
 
+/// The databases the login may see, as the server describes them: with their `name`, `sizeOnDisk` and `empty`.
+pub fn Client.list_databases(c: Client, options: ListOptions = ListOptions {}) -> Vec<bson.Document> from {} needs { Io } fails { Error } {
+    c.listed(options, false)?
+}
+
 /// The names of all databases the login may see.
-pub fn Client.database_names(c: Client) -> Vec<str> needs { Io } fails { Error } {
+pub fn Client.database_names(c: Client, options: ListOptions = ListOptions {}) -> Vec<str> from {} needs { Io } fails { Error } {
+    [d.get<str>("name") ?? "" for d in c.listed(options, true)?]
+}
+
+priv fn Client.listed(c: Client, options: ListOptions, name_only: bool) -> Vec<bson.Document> from {} needs { Io } fails { Error } {
+    let body = bson.doc().with("listDatabases", 1i32)
+    if name_only { body.insert("nameOnly", true) }
+    set(mut body, "filter", options.filter)
+    add_more(mut body, options.more, .ListDatabases)?
     let call = Call {
         database: "admin",
-        body: bson.doc().with("listDatabases", 1i32).with("nameOnly", true),
+        body,
         kind: .Read,
         need: .Read(ReadPreference {}),
         retry: true,
         deadline: call_deadline(c.config.timeout_ms),
     }
     let reply = run_once(c, .None, call)?
-    let found = decode<Vec<bson.Document>>(reply, "databases")?
-    [d.get<str>("name") ?? "" for d in found]
+    decode<Vec<bson.Document>>(reply, "databases")?
 }
 
 /// Ends the client's sessions and closes its connections. Close cursors and sessions first.

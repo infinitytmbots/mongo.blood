@@ -20,6 +20,14 @@ pub fn Database.create_collection(d: Database, name: view str, options: bson.Doc
     manage(d.client, d.session, d.name, d.client.config.write_concern, d.client.config.timeout_ms, move body)?
 }
 
+/// Options for [[Client.list_databases]], [[Database.list_collections]] and the methods that return only names.
+pub struct ListOptions {
+    /// List only what matches, such as `{name: "users"}`.
+    pub filter: bson.Document = bson.Document.new(),
+    /// Additional options: `comment`, and `authorizedDatabases` or `authorizedCollections`.
+    pub more: bson.Document = bson.Document.new(),
+}
+
 /// Runs any command on the primary and returns its reply.
 ///
 /// This is the way to everything that has no method of its own. The command's name must be the
@@ -30,19 +38,34 @@ pub fn Database.run_command(d: Database, body: bson.Document) -> bson.Document f
     run_once(d.client, d.session, Call { database: d.name.clone(), body: body.clone(), kind: .Other, need, deadline: call_deadline(d.client.config.timeout_ms) })?
 }
 
+/// The database's collections and views, as the server describes them: with their `name`, `type`,
+/// `options` and `info`.
+pub fn Database.list_collections(d: Database, options: ListOptions = ListOptions {}) -> Vec<bson.Document> from {} needs { Io } fails { Error } {
+    d.listed(options, false)?
+}
+
 /// The names of the database's collections and views.
-pub fn Database.collection_names(d: Database) -> Vec<str> from {} needs { Io } fails { Error } {
+pub fn Database.collection_names(d: Database, options: ListOptions = ListOptions {}) -> Vec<str> from {} needs { Io } fails { Error } {
+    // The server leaves out everything but the names before it looks at the filter.
+    let by_name = for e in options.filter.entries() { if e.key != "name" { break false } } else { true }
+    [item.get<str>("name") ?? "" for item in d.listed(options, by_name)?]
+}
+
+priv fn Database.listed(d: Database, options: ListOptions, name_only: bool) -> Vec<bson.Document> from {} needs { Io } fails { Error } {
     internal.command.check_database(d.name)?
+    let body = bson.doc().with("listCollections", 1i32).with("cursor", bson.doc())
+    if name_only { body.insert("nameOnly", true) }
+    set(mut body, "filter", options.filter)
+    add_more(mut body, options.more, .ListCollections)?
     let call = Call {
         database: d.name.clone(),
-        body: bson.doc().with("listCollections", 1i32).with("cursor", bson.doc()).with("nameOnly", true),
+        body,
         kind: .Read,
         need: .Read(ReadPreference {}),
         retry: true,
         deadline: call_deadline(d.client.config.timeout_ms),
     }
-    let list = query(d.client, d.session, move call, r"$cmd.listCollections", d.client.config.timeout_ms, 0)?
-    [item.get<str>("name") ?? "" for item in list.all<bson.Document>()?]
+    query(d.client, d.session, move call, r"$cmd.listCollections", d.client.config.timeout_ms, 0)?.all<bson.Document>()?
 }
 
 /// Deletes the database and everything in it.

@@ -78,6 +78,16 @@ fn total_sales(orders: mongo.Collection) -> i64 needs { mongo.Io } fails { mongo
     sum
 }
 
+fn views(db: mongo.Database) -> Vec<str> needs { mongo.Io } fails { mongo.Error } {
+    db.collection_names(mongo.ListOptions { filter: bson.doc().with("type", "view") })?
+}
+
+/// Swaps in a collection that was filled under another name.
+fn publish(db: mongo.Database) needs { mongo.Io } fails { mongo.Error } {
+    db.collection("books_new").rename("books", true)?
+    db.collection("books").modify(bson.doc().with("validator", bson.doc().with("title", bson.doc().with(r"$type", "string"))))?
+}
+
 fn charge(payments: mongo.Collection, order: str) -> str needs { mongo.Io } {
     // The order is the `_id`, so a second attempt can't charge twice.
     match (try payments.insert_one(bson.doc().with("_id", order))) {
@@ -137,6 +147,12 @@ priv fn docs_tour(url: str) -> str needs { mongo.Io, std.tasks.Tasks } fails { m
         commit_surely(session)?
         if books.count_documents(bson.doc())? != 2 { return "not committed" }
     }
+    let db = client.database("blood_mongo_docs")
+    db.collection("books_new").drop()?
+    db.collection("books_new").insert_one(Book { isbn: "9", title: "New" })?
+    publish(db)?
+    if books.count_documents(bson.doc())? != 1 || views(db)? != [] { return "not published" }
+    if (try books.insert_one(bson.doc().with("title", 1i32))) is .Ok(_) { return "no validator" }
     let orders = client.collection("blood_mongo_docs", "orders")
     orders.insert_many([bson.doc().with("total", 3i32), bson.doc().with("total", 4i64), bson.doc()])?
     if total_sales(orders)? != 7 { return "wrong sum" }

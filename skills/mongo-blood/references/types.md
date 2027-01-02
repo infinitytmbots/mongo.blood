@@ -231,6 +231,13 @@ pub struct InsertOptions {
     pub more: bson.Document = bson.Document.new(),
 }
 
+pub struct ListOptions {
+    /// List only what matches, such as `{name: "users"}`.
+    pub filter: bson.Document = bson.Document.new(),
+    /// Additional options: `comment`, and `authorizedDatabases` or `authorizedCollections`.
+    pub more: bson.Document = bson.Document.new(),
+}
+
 @derive(Copy, Eq, Show)
 pub enum Mechanism {
     ScramSha256,

@@ -1,0 +1,64 @@
+/// Managing databases and collections, on a fake server.
+namespace mongo.tests
+
+priv fn databases(names: Vec<str>) -> mongo.FakeReply {
+    .Document(bson.doc().with("databases", [bson.doc().with("name", n).with("sizeOnDisk", 8192i64).with("empty", false) for n in names]))
+}
+
+test "databases and collections are listed with their details, or by name only" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let client = fake.client()
+        fake.reply("listDatabases", databases(["app", "logs"]))
+        let all = client.list_databases()?
+        assert all.len() == 2 && all[1].get<str>("name")? == "logs" && all[1].get<i64>("sizeOnDisk")? == 8192
+        assert last(fake) == bson.doc().with("listDatabases", 1i32) && fake.sent()[0].database == "admin"
+
+        let app_only = bson.doc().with("name", "app")
+        fake.reply("listDatabases", databases(["app"]))
+        assert client.database_names(mongo.ListOptions { filter: app_only.clone(), more: bson.doc().with("authorizedDatabases", true) })? == ["app"]
+        assert last(fake).get<bool>("nameOnly")? && last(fake).get<bson.Document>("filter")? == app_only && last(fake).get<bool>("authorizedDatabases")?
+
+        let db = client.database("app")
+        let found = bson.doc().with("name", "pets").with("type", "collection").with("options", bson.doc().with("capped", true))
+        fake.reply("listCollections", .Documents([found.clone()]))
+        assert db.list_collections(mongo.ListOptions { more: noted("audit") })? == [found.clone()]
+        assert !last(fake).contains("nameOnly") && last(fake).get<str>("comment")? == "audit"
+
+        // The server applies `nameOnly` first, so a filter on anything else would find nothing.
+        for (filter, name_only) in [(bson.doc(), true), (app_only, true), (bson.doc().with("type", "view"), false)] {
+            fake.reply("listCollections", .Documents([found.clone()]))
+            assert db.collection_names(mongo.ListOptions { filter: filter.clone() })? == ["pets"]
+            assert last(fake).contains("nameOnly") == name_only
+        }
+
+        let sent = fake.sent().len()
+        let bad = mongo.ListOptions { more: bson.doc().with("nameOnly", true) }
+        assert (try client.list_databases(bad)) is .Err(.Argument(_)) && (try db.list_collections(bad)) is .Err(.Argument(_))
+        assert fake.sent().len() == sent
+    }
+}
+
+test "collections can be renamed and modified, and lose all indexes at once" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let pets = fake.client().collection("app", "pets")
+        for command in ["renameCollection", "renameCollection", "collMod", "dropIndexes"] { fake.reply(command, .Document(bson.doc())) }
+        pets.rename("animals")?
+        assert last(fake) == bson.doc().with("renameCollection", "app.pets").with("to", "app.animals") && fake.sent()[0].database == "admin"
+        pets.rename("old.animals", true)?
+        assert last(fake).get<str>("to")? == "app.old.animals" && last(fake).get<bool>("dropTarget")?
+        pets.modify(bson.doc().with("validationLevel", "moderate"))?
+        assert last(fake) == bson.doc().with("collMod", "pets").with("validationLevel", "moderate")
+        pets.drop_all_indexes()?
+        assert last(fake) == bson.doc().with("dropIndexes", "pets").with("index", "*")
+
+        for name in ["", ".x", "a\0b"] { assert (try pets.rename(name)) is .Err(.Argument(_)) }
+        assert (try pets.modify(bson.doc())) is .Err(.Argument(_))
+        assert (try pets.modify(bson.doc().with("drop", "pets"))) is .Err(.Argument(_))
+        assert (try pets.drop_index("*")) is .Err(.Argument(_))
+        assert fake.sent().len() == 4
+    }
+}

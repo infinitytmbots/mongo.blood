@@ -1,6 +1,6 @@
 ---
 title: Database
-description: "Reference for mongo in Blood: Database.collection, Database.create_collection, Database.run_command, Database.collection_names, Database.drop, Database.watch."
+description: "Reference for mongo in Blood: Database.collection, Database.create_collection, Database.run_command, Database.list_collections, Database.collection_names, Database.drop."
 parent: Reference
 nav_order: 6
 ---
@@ -45,10 +45,19 @@ Runs any command on the primary and returns its reply.
 This is the way to everything that has no method of its own. The command's name must be the
 document's first field.
 
+<h2 id="database-list-collections">Database.list_collections</h2>
+
+```rust
+pub fn Database.list_collections(d: Database, options: ListOptions = ListOptions {}) -> Vec<bson.Document> from {} needs { Io } fails { Error }
+```
+
+The database's collections and views, as the server describes them: with their `name`, `type`,
+`options` and `info`.
+
 <h2 id="database-collection-names">Database.collection_names</h2>
 
 ```rust
-pub fn Database.collection_names(d: Database) -> Vec<str> from {} needs { Io } fails { Error }
+pub fn Database.collection_names(d: Database, options: ListOptions = ListOptions {}) -> Vec<str> from {} needs { Io } fails { Error }
 ```
 
 The names of the database's collections and views.
@@ -68,5 +77,18 @@ pub fn Database.watch(d: Database, pipeline: Vec<bson.Document>, options: WatchO
 ```
 
 Watches every collection of this database. See [`Collection.watch`](collection.html#collection-watch).
+
+<h2 id="listoptions">ListOptions</h2>
+
+```rust
+pub struct ListOptions {
+    /// List only what matches, such as `{name: "users"}`.
+    pub filter: bson.Document = bson.Document.new(),
+    /// Additional options: `comment`, and `authorizedDatabases` or `authorizedCollections`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+Options for [`Client.list_databases`](client.html#client-list-databases), [`Database.list_collections`](database.html#database-list-collections) and the methods that return only names.
 
 {% endraw %}

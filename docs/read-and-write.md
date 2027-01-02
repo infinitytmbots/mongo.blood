@@ -1,6 +1,6 @@
 ---
 title: Read and write
-description: "Find, insert, update, upsert, bulk write, aggregate and index MongoDB documents from Blood, with your own structs."
+description: "Find, insert, update, upsert, bulk write, aggregate and index MongoDB documents from Blood, and manage databases and collections."
 nav_order: 3
 ---
 
@@ -116,7 +116,29 @@ fn prepare(books: mongo.Collection) needs { mongo.Io } fails { mongo.Error } {
 }
 ```
 
-Creating an index that already exists does nothing.
+Creating an index that already exists does nothing. `drop_index` drops one by its name, and `drop_all_indexes` drops all but the one on `_id`.
+
+## Databases and collections
+
+`client.list_databases()` and `db.list_collections()` return what the server knows about each one. `database_names()` and `collection_names()` return only the names. All four take a `filter`.
+
+```rust
+fn views(db: mongo.Database) -> Vec<str> needs { mongo.Io } fails { mongo.Error } {
+    db.collection_names(mongo.ListOptions { filter: bson.doc().with("type", "view") })?
+}
+```
+
+A login that may not list everything can ask for its own with `authorizedDatabases` or `authorizedCollections` in `more`.
+
+```rust
+/// Swaps in a collection that was filled under another name.
+fn publish(db: mongo.Database) needs { mongo.Io } fails { mongo.Error } {
+    db.collection("books_new").rename("books", true)?
+    db.collection("books").modify(bson.doc().with("validator", bson.doc().with("title", bson.doc().with(r"$type", "string"))))?
+}
+```
+
+`rename` stays in the same database. Without `true`, it fails if there is a collection with the new name. `modify` takes the settings of MongoDB's [`collMod`](https://www.mongodb.com/docs/manual/reference/command/collMod/). `create_collection` makes one with settings from the start, and `drop` deletes a collection or a database.
 
 ## Options without a field
 
@@ -153,6 +175,9 @@ fn retire(books: mongo.Collection) -> u64 needs { mongo.Io } fails { mongo.Error
 | `find_one_and_*` | `collation`, `hint`, `comment`, `let`, `arrayFilters`, `bypassDocumentValidation` |
 | `create_index` | `collation`, `weights`, `sparse`, `hidden`, `wildcardProjection`, `default_language`, `language_override`, `textIndexVersion`, `2dsphereIndexVersion`, `bits`, `min`, `max`, `storageEngine`, `v`, `background` |
 | `create_collection` options | `capped`, `size`, `max`, `validator`, `validationLevel`, `validationAction`, `collation`, `timeseries`, `expireAfterSeconds`, `clusteredIndex`, `changeStreamPreAndPostImages`, `indexOptionDefaults`, `storageEngine`, `viewOn`, `pipeline`, `comment` |
+| `modify` | `validator`, `validationLevel`, `validationAction`, `index`, `expireAfterSeconds`, `timeseries`, `changeStreamPreAndPostImages`, `cappedSize`, `cappedMax`, `viewOn`, `pipeline`, `dryRun`, `comment` |
+| `list_databases`, `database_names` | `authorizedDatabases`, `comment` |
+| `list_collections`, `collection_names` | `authorizedCollections`, `comment` |
 | `watch` | `startAfter`, `startAtOperationTime`, `fullDocumentBeforeChange`, `showExpandedEvents`, `fullDocument`, `comment`, `collation` |
 
 Duplicate or unsupported keys return `Error.Argument` before the driver sends the command. Server version and operation restrictions still apply. Choose only one starting position for a change stream.

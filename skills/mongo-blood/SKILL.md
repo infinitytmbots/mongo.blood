@@ -222,14 +222,16 @@ mongo.Client
   Client.connect_with(config: Config) -> Client !
   .database(name: view str) -> Database
   .collection(database: view str, name: view str) -> Collection
-  .database_names() -> Vec<str> !
+  .list_databases(options: ListOptions = {}) -> Vec<bson.Document> !
+  .database_names(options: ListOptions = {}) -> Vec<str> !
   .close() needs { Io }
   .start_session() -> Session needs { std.sys.Clock, std.sys.Random } fails { Error }
 mongo.Database
   .collection(name: view str) -> Collection
   .create_collection(name: view str, options: bson.Document = bson.Document.new()) !
   .run_command(body: bson.Document) -> bson.Document !
-  .collection_names() -> Vec<str> !
+  .list_collections(options: ListOptions = {}) -> Vec<bson.Document> !
+  .collection_names(options: ListOptions = {}) -> Vec<str> !
   .drop() !
   .watch(pipeline: Vec<bson.Document>, options: WatchOptions = {}) -> ChangeStream !
 mongo.Collection
@@ -255,6 +257,9 @@ mongo.Collection
   .create_index(keys: bson.Document, options: IndexOptions = {}) -> str !
   .list_indexes() -> Vec<bson.Document> !
   .drop_index(name: str) !
+  .drop_all_indexes() !
+  .rename(to: str, drop_target: bool = false) !
+  .modify(changes: bson.Document) !
   .drop() !
   .watch(pipeline: Vec<bson.Document>, options: WatchOptions = {}) -> ChangeStream !
 mongo.Cursor

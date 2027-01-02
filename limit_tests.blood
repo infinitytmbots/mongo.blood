@@ -85,8 +85,9 @@ test "only lines with a name server's address count in resolv.conf" {
 
 namespace mongo
 
-priv const EVERY_TARGET: [ExtraFor; 14] = [
-    .Find, .Aggregate, .Count, .EstimatedCount, .Insert, .Update, .UpdateStatement, .Delete, .DeleteStatement, .Bulk, .Modify, .Index, .Create, .Watch,
+priv const EVERY_TARGET: [ExtraFor; 17] = [
+    .Find, .Aggregate, .Count, .EstimatedCount, .Insert, .Update, .UpdateStatement, .Delete, .DeleteStatement, .Bulk, .Modify, .Index, .Create,
+    .CollMod, .ListDatabases, .ListCollections, .Watch,
 ]
 
 priv fn extras_of(target: ExtraFor) -> Vec<str> {
@@ -110,6 +111,12 @@ priv fn extras_of(target: ExtraFor) -> Vec<str> {
             "capped", "size", "max", "validator", "validationLevel", "validationAction", "collation", "timeseries", "expireAfterSeconds", "clusteredIndex",
             "changeStreamPreAndPostImages", "indexOptionDefaults", "storageEngine", "viewOn", "pipeline", "comment",
         ],
+        .CollMod => [
+            "validator", "validationLevel", "validationAction", "index", "expireAfterSeconds", "timeseries", "changeStreamPreAndPostImages", "cappedSize",
+            "cappedMax", "viewOn", "pipeline", "dryRun", "comment",
+        ],
+        .ListDatabases => ["authorizedDatabases", "comment"],
+        .ListCollections => ["authorizedCollections", "comment"],
         .Watch => ["startAfter", "startAtOperationTime", "fullDocumentBeforeChange", "showExpandedEvents", "fullDocument", "comment", "collation"],
     }
 }

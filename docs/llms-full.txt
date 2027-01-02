@@ -262,7 +262,29 @@ fn prepare(books: mongo.Collection) needs { mongo.Io } fails { mongo.Error } {
 }
 ```
 
-Creating an index that already exists does nothing.
+Creating an index that already exists does nothing. `drop_index` drops one by its name, and `drop_all_indexes` drops all but the one on `_id`.
+
+## Databases and collections
+
+`client.list_databases()` and `db.list_collections()` return what the server knows about each one. `database_names()` and `collection_names()` return only the names. All four take a `filter`.
+
+```rust
+fn views(db: mongo.Database) -> Vec<str> needs { mongo.Io } fails { mongo.Error } {
+    db.collection_names(mongo.ListOptions { filter: bson.doc().with("type", "view") })?
+}
+```
+
+A login that may not list everything can ask for its own with `authorizedDatabases` or `authorizedCollections` in `more`.
+
+```rust
+/// Swaps in a collection that was filled under another name.
+fn publish(db: mongo.Database) needs { mongo.Io } fails { mongo.Error } {
+    db.collection("books_new").rename("books", true)?
+    db.collection("books").modify(bson.doc().with("validator", bson.doc().with("title", bson.doc().with(r"$type", "string"))))?
+}
+```
+
+`rename` stays in the same database. Without `true`, it fails if there is a collection with the new name. `modify` takes the settings of MongoDB's [`collMod`](https://www.mongodb.com/docs/manual/reference/command/collMod/). `create_collection` makes one with settings from the start, and `drop` deletes a collection or a database.
 
 ## Options without a field
 
@@ -299,6 +321,9 @@ fn retire(books: mongo.Collection) -> u64 needs { mongo.Io } fails { mongo.Error
 | `find_one_and_*` | `collation`, `hint`, `comment`, `let`, `arrayFilters`, `bypassDocumentValidation` |
 | `create_index` | `collation`, `weights`, `sparse`, `hidden`, `wildcardProjection`, `default_language`, `language_override`, `textIndexVersion`, `2dsphereIndexVersion`, `bits`, `min`, `max`, `storageEngine`, `v`, `background` |
 | `create_collection` options | `capped`, `size`, `max`, `validator`, `validationLevel`, `validationAction`, `collation`, `timeseries`, `expireAfterSeconds`, `clusteredIndex`, `changeStreamPreAndPostImages`, `indexOptionDefaults`, `storageEngine`, `viewOn`, `pipeline`, `comment` |
+| `modify` | `validator`, `validationLevel`, `validationAction`, `index`, `expireAfterSeconds`, `timeseries`, `changeStreamPreAndPostImages`, `cappedSize`, `cappedMax`, `viewOn`, `pipeline`, `dryRun`, `comment` |
+| `list_databases`, `database_names` | `authorizedDatabases`, `comment` |
+| `list_collections`, `collection_names` | `authorizedCollections`, `comment` |
 | `watch` | `startAfter`, `startAtOperationTime`, `fullDocumentBeforeChange`, `showExpandedEvents`, `fullDocument`, `comment`, `collation` |
 
 Duplicate or unsupported keys return `Error.Argument` before the driver sends the command. Server version and operation restrictions still apply. Choose only one starting position for a change stream.
@@ -508,6 +533,9 @@ The fake provides a `Client` that runs the driver’s cursor, retry, transaction
 | `update_one`, `update_many`, `replace_one` | `update` | `.Document(bson.doc().with("n", 1i32).with("nModified", 1i32))` |
 | `delete_one`, `delete_many` | `delete` | `.Document(bson.doc().with("n", 1i32))` |
 | `find_one_and_*` | `findAndModify` | `.Document(bson.doc().with("value", found))` |
+| `list_databases`, `database_names` | `listDatabases` | `.Document(bson.doc().with("databases", found))` |
+| `list_collections`, `collection_names` | `listCollections` | `.Documents([bson.doc().with("name", "books")])` |
+| `rename`, `modify`, `drop_index`, `drop_all_indexes` | `renameCollection`, `collMod`, `dropIndexes` | `.Document(bson.doc())` |
 | later events of a change stream | `getMore` | `.Documents([..])` |
 
 By default inserts succeed, transactions commit and change streams wait without events. For ordinary cursors, script each `getMore` reply. A missing reply fails with an error that names the command.
@@ -702,10 +730,18 @@ pub fn Client.collection(c: Client, database: view str, name: view str) -> Colle
 
 A collection on the server. It doesn't have to exist yet: the first write creates it.
 
+## Client.list_databases
+
+```rust
+pub fn Client.list_databases(c: Client, options: ListOptions = ListOptions {}) -> Vec<bson.Document> from {} needs { Io } fails { Error }
+```
+
+The databases the login may see, as the server describes them: with their `name`, `sizeOnDisk` and `empty`.
+
 ## Client.database_names
 
 ```rust
-pub fn Client.database_names(c: Client) -> Vec<str> needs { Io } fails { Error }
+pub fn Client.database_names(c: Client, options: ListOptions = ListOptions {}) -> Vec<str> from {} needs { Io } fails { Error }
 ```
 
 The names of all databases the login may see.
@@ -924,6 +960,34 @@ The collection's indexes, as the server describes them.
 ```rust
 pub fn Collection.drop_index(c: Collection, name: str) needs { Io } fails { Error }
 ```
+
+## Collection.drop_all_indexes
+
+```rust
+pub fn Collection.drop_all_indexes(c: Collection) needs { Io } fails { Error }
+```
+
+Drops every index but the one on `_id`, which MongoDB always keeps.
+
+## Collection.rename
+
+```rust
+pub fn Collection.rename(c: Collection, to: str, drop_target: bool = false) needs { Io } fails { Error }
+```
+
+Renames the collection within its database. `drop_target` replaces a collection that already
+has the new name, and without it that is an error.
+
+This `Collection` keeps the old name. Get another one from the database for the new name.
+
+## Collection.modify
+
+```rust
+pub fn Collection.modify(c: Collection, changes: bson.Document) needs { Io } fails { Error }
+```
+
+Changes settings of the collection or view, such as `validator`, `expireAfterSeconds` or
+`index`, as MongoDB's `collMod` command names them.
 
 ## Collection.drop
 
@@ -1443,10 +1507,19 @@ Runs any command on the primary and returns its reply.
 This is the way to everything that has no method of its own. The command's name must be the
 document's first field.
 
+## Database.list_collections
+
+```rust
+pub fn Database.list_collections(d: Database, options: ListOptions = ListOptions {}) -> Vec<bson.Document> from {} needs { Io } fails { Error }
+```
+
+The database's collections and views, as the server describes them: with their `name`, `type`,
+`options` and `info`.
+
 ## Database.collection_names
 
 ```rust
-pub fn Database.collection_names(d: Database) -> Vec<str> from {} needs { Io } fails { Error }
+pub fn Database.collection_names(d: Database, options: ListOptions = ListOptions {}) -> Vec<str> from {} needs { Io } fails { Error }
 ```
 
 The names of the database's collections and views.
@@ -1466,6 +1539,19 @@ pub fn Database.watch(d: Database, pipeline: Vec<bson.Document>, options: WatchO
 ```
 
 Watches every collection of this database. See [`Collection.watch`](https://mongo.bloodpkgs.org/reference/collection.html#collection-watch).
+
+## ListOptions
+
+```rust
+pub struct ListOptions {
+    /// List only what matches, such as `{name: "users"}`.
+    pub filter: bson.Document = bson.Document.new(),
+    /// Additional options: `comment`, and `authorizedDatabases` or `authorizedCollections`.
+    pub more: bson.Document = bson.Document.new(),
+}
+```
+
+Options for [`Client.list_databases`](https://mongo.bloodpkgs.org/reference/client.html#client-list-databases), [`Database.list_collections`](https://mongo.bloodpkgs.org/reference/database.html#database-list-collections) and the methods that return only names.
 
 ---
 
