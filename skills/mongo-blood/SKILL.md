@@ -209,7 +209,7 @@ test "adding points survives a lost connection" {
 
 Don't write these yourself: a connection pool, a second try after a lost connection, finding the new primary, an `_id` for a document without one, splitting large inserts, running a transaction again, resuming a change stream after a broken connection, and turning documents into JSON (`document.to_json()`).
 
-Not there: GridFS, transactions on sharded clusters, client-side encryption, TLS 1.2 and logins other than SCRAM. [All limits](https://mongo.bloodpkgs.org/security-and-limits.html). For a command without a method, use `run_command`, with the command's name as the first field.
+Not there: GridFS, transactions on sharded clusters, client-side encryption, TLS 1.2 and logins other than SCRAM. [All limits](https://mongo.bloodpkgs.org/security-and-limits.html). For a command without a method, use `run_command`, or `run_cursor_command` if it answers with a cursor. The command's name is the first field.
 
 ## Signatures
 
@@ -226,10 +226,13 @@ mongo.Client
   .database_names(options: ListOptions = {}) -> Vec<str> !
   .close() needs { Io }
   .start_session() -> Session needs { std.sys.Clock, std.sys.Random } fails { Error }
+  .watch(pipeline: Vec<bson.Document>, options: WatchOptions = {}) -> ChangeStream !
 mongo.Database
   .collection(name: view str) -> Collection
   .create_collection(name: view str, options: bson.Document = bson.Document.new()) !
-  .run_command(body: bson.Document) -> bson.Document !
+  .run_command(body: bson.Document, options: CommandOptions = {}) -> bson.Document !
+  .run_cursor_command(body: bson.Document, options: CursorCommandOptions = {}) -> Cursor !
+  .aggregate(pipeline: Vec<bson.Document>, options: AggregateOptions = {}) -> Cursor !
   .list_collections(options: ListOptions = {}) -> Vec<bson.Document> !
   .collection_names(options: ListOptions = {}) -> Vec<str> !
   .drop() !

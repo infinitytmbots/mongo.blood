@@ -107,6 +107,17 @@ fn total_stock(books: mongo.Collection) -> i64 needs { mongo.Io } fails { mongo.
 }
 ```
 
+`Database.aggregate` runs a pipeline that starts without a collection.
+
+```rust
+/// What the server is working on for longer than `seconds`.
+fn slow_operations(client: mongo.Client, seconds: i32) -> Vec<bson.Document> needs { mongo.Io } fails { mongo.Error } {
+    let slow = bson.doc().with(r"$match", bson.doc().with("secs_running", bson.doc().with(r"$gt", seconds)))
+    let admin = client.database("admin")
+    admin.aggregate([bson.doc().with(r"$currentOp", bson.doc()), slow])?.all<bson.Document>()?
+}
+```
+
 ## Indexes
 
 ```rust
@@ -182,7 +193,9 @@ fn retire(books: mongo.Collection) -> u64 needs { mongo.Io } fails { mongo.Error
 
 Duplicate or unsupported keys return `Error.Argument` before the driver sends the command. Server version and operation restrictions still apply. Choose only one starting position for a change stream.
 
-Use `Database.run_command` only for trusted commands. It returns the raw reply, so check for operation-specific errors such as `writeConcernError`.
+## Any other command
+
+`Database.run_command` runs a command that has no method, and returns the raw reply. Check it for operation-specific errors such as `writeConcernError`. `Database.run_cursor_command` is for commands that answer with a cursor, and returns their documents. Both use the primary, unless their options have a `read_preference`. Use them only for trusted commands.
 
 ## Write results
 

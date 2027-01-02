@@ -293,9 +293,15 @@ pub fn Collection.distinct<T: bson.Decode>(c: Collection, field: str, filter: bs
 
 /// Runs an aggregation pipeline.
 pub fn Collection.aggregate(c: Collection, pipeline: Vec<bson.Document>, options: AggregateOptions = AggregateOptions {}) -> Cursor from { c } needs { Io } fails { Error } {
+    let call = pipeline_call(c, .Str(c.name.clone()), pipeline, options)?
+    query(c.client, c.session, move call, c.name, c.timeout_ms(), options.batch_size)?
+}
+
+/// The `aggregate` command for `target`: a collection's name, or 1 for the whole database.
+priv fn pipeline_call(c: Collection, move target: bson.Value, pipeline: Vec<bson.Document>, options: AggregateOptions) -> Call from {} needs { std.sys.Clock } fails { Error } {
     let batch = bson.doc()
     if options.batch_size > 0 { batch.insert("batchSize", options.batch_size) }
-    let body = bson.doc().with("aggregate", c.name).with("pipeline", pipeline).with("cursor", batch)
+    let body = bson.doc().with_value("aggregate", move target).with("pipeline", pipeline).with("cursor", batch)
     add_more(mut body, options.more, .Aggregate)?
     let call = read_call(c, move body)?
     // These stages write, so they need the primary and must not run twice.
@@ -308,7 +314,7 @@ pub fn Collection.aggregate(c: Collection, pipeline: Vec<bson.Document>, options
             c.confirm(mut call.body)
         }
     }
-    query(c.client, c.session, move call, c.name, c.timeout_ms(), options.batch_size)?
+    call
 }
 
 // Writing

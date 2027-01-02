@@ -67,8 +67,8 @@ priv fn open(c: Client, session: Option<view Session>, move call: Call) -> Opene
     }
 }
 
-/// Runs a call that answers with a cursor over `collection`.
-priv fn query(c: Client, session: Option<view Session>, move call: Call, collection: str, timeout_ms: u64, batch_size: u32) -> Cursor from { c, session } needs { Io } fails { Error } {
+/// Runs a call that answers with a cursor over `collection`. If that is empty, the server says what it is over.
+priv fn query(c: Client, move session: Option<view Session>, move call: Call, collection: str, timeout_ms: u64, batch_size: u32) -> Cursor from { c, session } needs { Io } fails { Error } {
     let database = call.database.clone()
     let comment: Option<bson.Value> = if call.body.get_view("comment") is .Some(text) { .Some(text.to_owned()) } else { .None }
     let Opened { own, from: server, first } = open(c, session, move call)?
@@ -77,7 +77,7 @@ priv fn query(c: Client, session: Option<view Session>, move call: Call, collect
         session,
         own,
         database,
-        collection: collection.clone(),
+        collection: if collection.is_empty() { first.collection } else { collection.clone() },
         from: server,
         id: first.id,
         batch: first.bytes,
@@ -95,6 +95,8 @@ priv struct Batch {
     /// The bytes of a BSON array.
     priv bytes: Vec<u8>,
     priv token: Option<bson.Document>,
+    /// The collection to ask for more, as the server names it.
+    priv collection: str,
 }
 
 /// Reads a reply with a `cursor` field.
@@ -105,7 +107,10 @@ priv fn read_batch(move answer: Answer, field: str) -> Batch from {} fails { Err
     let .Some(raw) = batch else { fail .Protocol("the reply has no $field") }
     if raw.field != field { fail .Protocol("expected $field, got ${raw.field}") }
     let token: Option<bson.Document> = if cursor.contains("postBatchResumeToken") { .Some(decode<bson.Document>(cursor, "postBatchResumeToken")?) } else { .None }
-    Batch { id, bytes: raw.bytes, token }
+    // The database comes first, and has no dots.
+    let ns = cursor.get<str>("ns") ?? ""
+    let collection: str = if (try ns.split_once(".")) is .Ok(parts) { parts.after.clone() } else { "" }
+    Batch { id, bytes: raw.bytes, token, collection }
 }
 
 /// The next document as a `T`, or `.None` at the end. Ask for a [[bson.Document]] to get it as it is.

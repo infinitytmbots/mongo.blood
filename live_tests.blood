@@ -328,6 +328,26 @@ test "live: databases and collections can be listed, renamed and modified" {
     }
 }
 
+test "live: databases can be aggregated, and any command can answer with a cursor" {
+    provide { std.sys.Host, tls.Unaudited } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        let db = client.database(TEST_DB)
+        let numbers = db.collection("commands")
+        numbers.drop()?
+        numbers.insert_many([bson.doc().with("_id", i) for i in 0i32..7])?
+        let documents: Vec<bson.Document> = [bson.doc().with(r"$documents", bson.array([bson.doc().with("a", 1i32), bson.doc().with("a", 2i32)]))]
+        assert db.aggregate(documents, mongo.AggregateOptions { batch_size: 1 })?.all<bson.Document>()?.len() == 2
+        let command = bson.doc().with("find", "commands").with("sort", bson.doc().with("_id", 1i32)).with("batchSize", 2i32)
+        let options = mongo.CursorCommandOptions { batch_size: 3, comment: .Some(.Str("rest")), read_preference: .Some(mongo.ReadPreference { mode: .SecondaryPreferred }) }
+        // A secondary may not have all of them yet.
+        assert db.run_cursor_command(command)?.all<bson.Document>()?.len() == 7
+        assert db.run_cursor_command(command, options)?.all<bson.Document>()?.len() <= 7
+        assert db.run_command(bson.doc().with("ping", 1i32), mongo.CommandOptions { read_preference: .Some(mongo.ReadPreference { mode: .Nearest }) })?.get<f64>("ok")? == 1.0
+        numbers.drop()?
+    }
+}
+
 priv fn total(c: mongo.Collection) -> i64 needs { mongo.Io } fails { mongo.Error, bson.Error } {
     let sum: i64 = 0
     for d in c.find(bson.doc())?.all<bson.Document>()? { sum += d.get<i64>("n")? }

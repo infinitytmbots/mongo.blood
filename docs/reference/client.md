@@ -93,4 +93,12 @@ pub fn Client.start_session(c: Client) -> Session from { c } needs { std.sys.Clo
 
 Starts a session. Fails with `Error.Unsupported` if the servers have none.
 
+<h2 id="client-watch">Client.watch</h2>
+
+```rust
+pub fn Client.watch(c: Client, pipeline: Vec<bson.Document>, options: WatchOptions = WatchOptions {}) -> ChangeStream from { c } needs { Io } fails { Error }
+```
+
+Watches every collection of every database, except `admin`, `config` and `local`. See [`Collection.watch`](collection.html#collection-watch).
+
 {% endraw %}

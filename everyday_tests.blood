@@ -62,3 +62,53 @@ test "collections can be renamed and modified, and lose all indexes at once" {
         assert fake.sent().len() == 4
     }
 }
+
+test "a whole database can be aggregated" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let db = fake.client().database("app")
+        let stages: Vec<bson.Document> = [bson.doc().with(r"$documents", bson.array([bson.doc().with("a", 1i32)]))]
+        fake.reply("aggregate", .Documents([bson.doc().with("a", 1i32)]))
+        assert db.aggregate(stages, mongo.AggregateOptions { batch_size: 3, more: noted("all") })?.all<bson.Document>()?.len() == 1
+        let sent = last(fake)
+        assert sent.get<i32>("aggregate")? == 1 && sent.get<bson.Document>("cursor")?.get<i32>("batchSize")? == 3 && sent.get<str>("comment")? == "all"
+        // A pipeline that writes must not run twice.
+        fake.reply("aggregate", .Disconnect)
+        assert (try { db.aggregate([bson.doc().with(r"$out", "copy")])?.all<bson.Document>()? }) is .Err(.Network { .. })
+        assert fake.sent().len() == 2
+    }
+}
+
+test "a client can watch the whole cluster" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        fake.reply("aggregate", .Documents([]))
+        let stream = fake.client().watch([bson.doc().with(r"$match", bson.doc())], mongo.WatchOptions { full_document: true })?
+        defer stream.close()
+        let sent = last(fake)
+        let first = statements(sent, "pipeline")[0].get<bson.Document>(r"$changeStream")?
+        assert fake.sent()[0].database == "admin" && sent.get<i32>("aggregate")? == 1 && statements(sent, "pipeline").len() == 2
+        assert first.get<bool>("allChangesForCluster")? && first.get<str>("fullDocument")? == "updateLookup"
+    }
+}
+
+test "any command that answers with a cursor can be read as one" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let db = fake.client().database("app")
+        let batch = bson.doc().with("id", 9i64).with("ns", "app.$$cmd.listCollections").with("firstBatch", bson.array([bson.doc().with("name", "a")]))
+        fake.reply("listCollections", .Document(bson.doc().with("cursor", batch)))
+        fake.reply("getMore", .Documents([bson.doc().with("name", "b")]))
+        let options = mongo.CursorCommandOptions { batch_size: 5, comment: .Some(.Str("more")) }
+        let names = [d.get<str>("name")? for d in db.run_cursor_command(bson.doc().with("listCollections", 1i32), options)?.all<bson.Document>()?]
+        assert names == ["a", "b"]
+        // The server says where the cursor lives.
+        assert last(fake).get<str>("collection")? == "$$cmd.listCollections" && last(fake).get<i32>("batchSize")? == 5 && last(fake).get<str>("comment")? == "more"
+        assert !fake.sent()[0].command.contains("comment")
+        fake.reply("dbStats", .Document(bson.doc().with("objects", 1i32)))
+        assert (try { db.run_cursor_command(bson.doc().with("dbStats", 1i32))?.all<bson.Document>()? }) is .Err(.Protocol(_))
+    }
+}

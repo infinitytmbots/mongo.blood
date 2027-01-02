@@ -56,6 +56,11 @@ pub struct CollectionOptions {
     pub timeout_ms: Option<u64> = .None,
 }
 
+pub struct CommandOptions {
+    /// Which server runs the command. `.None` is the primary, whatever the client prefers.
+    pub read_preference: Option<ReadPreference> = .None,
+}
+
 @derive(Copy, Eq, Show)
 pub enum Compressor { Snappy, Zlib, Zstd }
 
@@ -125,6 +130,15 @@ pub struct Credentials {
     pub source: str = "admin",
     /// `.None` asks the server, and prefers SHA-256.
     pub mechanism: Option<Mechanism> = .None,
+}
+
+pub struct CursorCommandOptions {
+    /// Which server runs the command. `.None` is the primary, whatever the client prefers.
+    pub read_preference: Option<ReadPreference> = .None,
+    /// Documents per round trip after the first one. The command has its own setting for that one.
+    pub batch_size: u32 = 0,
+    /// Goes along with each request for more.
+    pub comment: Option<bson.Value> = .None,
 }
 
 pub struct DeleteOptions {

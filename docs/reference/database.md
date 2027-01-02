@@ -1,6 +1,6 @@
 ---
 title: Database
-description: "Reference for mongo in Blood: Database.collection, Database.create_collection, Database.run_command, Database.list_collections, Database.collection_names, Database.drop."
+description: "Reference for mongo in Blood: Database.collection, Database.create_collection, Database.run_command, Database.run_cursor_command, Database.aggregate, Database.list_collections."
 parent: Reference
 nav_order: 6
 ---
@@ -37,13 +37,33 @@ Creates a collection with settings, such as `{capped: true, size: 1048576}`, `va
 <h2 id="database-run-command">Database.run_command</h2>
 
 ```rust
-pub fn Database.run_command(d: Database, body: bson.Document) -> bson.Document from {} needs { Io } fails { Error }
+pub fn Database.run_command(d: Database, body: bson.Document, options: CommandOptions = CommandOptions {}) -> bson.Document from {} needs { Io } fails { Error }
 ```
 
-Runs any command on the primary and returns its reply.
+Runs any command and returns its reply.
 
 This is the way to everything that has no method of its own. The command's name must be the
-document's first field.
+document's first field. It runs on the primary, unless the options say otherwise.
+
+<h2 id="database-run-cursor-command">Database.run_cursor_command</h2>
+
+```rust
+pub fn Database.run_cursor_command(d: Database, body: bson.Document, options: CursorCommandOptions = CursorCommandOptions {}) -> Cursor from { d } needs { Io } fails { Error }
+```
+
+Runs any command that answers with a cursor, and returns its results.
+
+The command's name must be the document's first field. Fails with `Error.Protocol` if the
+command worked but has no cursor.
+
+<h2 id="database-aggregate">Database.aggregate</h2>
+
+```rust
+pub fn Database.aggregate(d: Database, pipeline: Vec<bson.Document>, options: AggregateOptions = AggregateOptions {}) -> Cursor from { d } needs { Io } fails { Error }
+```
+
+Runs an aggregation pipeline that starts without a collection, such as with `$documents`, or
+with `$currentOp` in the database `admin`. See [`Collection.aggregate`](collection.html#collection-aggregate).
 
 <h2 id="database-list-collections">Database.list_collections</h2>
 
@@ -90,5 +110,31 @@ pub struct ListOptions {
 ```
 
 Options for [`Client.list_databases`](client.html#client-list-databases), [`Database.list_collections`](database.html#database-list-collections) and the methods that return only names.
+
+<h2 id="commandoptions">CommandOptions</h2>
+
+```rust
+pub struct CommandOptions {
+    /// Which server runs the command. `.None` is the primary, whatever the client prefers.
+    pub read_preference: Option<ReadPreference> = .None,
+}
+```
+
+Options for [`Database.run_command`](database.html#database-run-command).
+
+<h2 id="cursorcommandoptions">CursorCommandOptions</h2>
+
+```rust
+pub struct CursorCommandOptions {
+    /// Which server runs the command. `.None` is the primary, whatever the client prefers.
+    pub read_preference: Option<ReadPreference> = .None,
+    /// Documents per round trip after the first one. The command has its own setting for that one.
+    pub batch_size: u32 = 0,
+    /// Goes along with each request for more.
+    pub comment: Option<bson.Value> = .None,
+}
+```
+
+Options for [`Database.run_cursor_command`](database.html#database-run-cursor-command).
 
 {% endraw %}

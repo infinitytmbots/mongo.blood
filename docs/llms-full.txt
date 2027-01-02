@@ -253,6 +253,17 @@ fn total_stock(books: mongo.Collection) -> i64 needs { mongo.Io } fails { mongo.
 }
 ```
 
+`Database.aggregate` runs a pipeline that starts without a collection.
+
+```rust
+/// What the server is working on for longer than `seconds`.
+fn slow_operations(client: mongo.Client, seconds: i32) -> Vec<bson.Document> needs { mongo.Io } fails { mongo.Error } {
+    let slow = bson.doc().with(r"$match", bson.doc().with("secs_running", bson.doc().with(r"$gt", seconds)))
+    let admin = client.database("admin")
+    admin.aggregate([bson.doc().with(r"$currentOp", bson.doc()), slow])?.all<bson.Document>()?
+}
+```
+
 ## Indexes
 
 ```rust
@@ -328,7 +339,9 @@ fn retire(books: mongo.Collection) -> u64 needs { mongo.Io } fails { mongo.Error
 
 Duplicate or unsupported keys return `Error.Argument` before the driver sends the command. Server version and operation restrictions still apply. Choose only one starting position for a change stream.
 
-Use `Database.run_command` only for trusted commands. It returns the raw reply, so check for operation-specific errors such as `writeConcernError`.
+## Any other command
+
+`Database.run_command` runs a command that has no method, and returns the raw reply. Check it for operation-specific errors such as `writeConcernError`. `Database.run_cursor_command` is for commands that answer with a cursor, and returns their documents. Both use the primary, unless their options have a `read_preference`. Use them only for trusted commands.
 
 ## Write results
 
@@ -393,7 +406,7 @@ Source: https://mongo.bloodpkgs.org/change-streams.html
 
 # Change streams
 
-`watch` reports changes to a collection or a whole database as they happen. It needs a replica set or a sharded cluster.
+`watch` reports changes to a collection, a database or the whole cluster as they happen. It needs a replica set or a sharded cluster.
 
 ```rust
 fn next_sale(client: mongo.Client, after: Option<bson.Document>) -> Option<bson.Document> needs { mongo.Io } fails { mongo.Error } {
@@ -406,6 +419,16 @@ fn next_sale(client: mongo.Client, after: Option<bson.Document>) -> Option<bson.
 ```
 
 `.None` means no event arrived during the wait. For a resumable error, `next` attempts to reopen the cursor once in that call. If that fails, the caller receives the error.
+
+`client.watch` covers all databases but `admin`, `config` and `local`. The login needs the right to watch all of them.
+
+```rust
+fn next_anywhere(client: mongo.Client) -> Option<bson.Document> needs { mongo.Io } fails { mongo.Error } {
+    let stream = client.watch([])?
+    defer stream.close()
+    stream.next<bson.Document>(5_000)?
+}
+```
 
 ## Choose what to see
 
@@ -617,7 +640,7 @@ pub linear struct ChangeStream {
 }
 ```
 
-Changes to a collection or database, as documents in MongoDB's change event format.
+Changes to a collection, a database or the whole cluster, as documents in MongoDB's change event format.
 
 After a broken connection or a new primary, the stream carries on where it was. It needs a
 replica set or a sharded cluster.
@@ -761,6 +784,14 @@ pub fn Client.start_session(c: Client) -> Session from { c } needs { std.sys.Clo
 ```
 
 Starts a session. Fails with `Error.Unsupported` if the servers have none.
+
+## Client.watch
+
+```rust
+pub fn Client.watch(c: Client, pipeline: Vec<bson.Document>, options: WatchOptions = WatchOptions {}) -> ChangeStream from { c } needs { Io } fails { Error }
+```
+
+Watches every collection of every database, except `admin`, `config` and `local`. See [`Collection.watch`](https://mongo.bloodpkgs.org/reference/collection.html#collection-watch).
 
 ---
 
@@ -1499,13 +1530,33 @@ Creates a collection with settings, such as `{capped: true, size: 1048576}`, `va
 ## Database.run_command
 
 ```rust
-pub fn Database.run_command(d: Database, body: bson.Document) -> bson.Document from {} needs { Io } fails { Error }
+pub fn Database.run_command(d: Database, body: bson.Document, options: CommandOptions = CommandOptions {}) -> bson.Document from {} needs { Io } fails { Error }
 ```
 
-Runs any command on the primary and returns its reply.
+Runs any command and returns its reply.
 
 This is the way to everything that has no method of its own. The command's name must be the
-document's first field.
+document's first field. It runs on the primary, unless the options say otherwise.
+
+## Database.run_cursor_command
+
+```rust
+pub fn Database.run_cursor_command(d: Database, body: bson.Document, options: CursorCommandOptions = CursorCommandOptions {}) -> Cursor from { d } needs { Io } fails { Error }
+```
+
+Runs any command that answers with a cursor, and returns its results.
+
+The command's name must be the document's first field. Fails with `Error.Protocol` if the
+command worked but has no cursor.
+
+## Database.aggregate
+
+```rust
+pub fn Database.aggregate(d: Database, pipeline: Vec<bson.Document>, options: AggregateOptions = AggregateOptions {}) -> Cursor from { d } needs { Io } fails { Error }
+```
+
+Runs an aggregation pipeline that starts without a collection, such as with `$documents`, or
+with `$currentOp` in the database `admin`. See [`Collection.aggregate`](https://mongo.bloodpkgs.org/reference/collection.html#collection-aggregate).
 
 ## Database.list_collections
 
@@ -1552,6 +1603,32 @@ pub struct ListOptions {
 ```
 
 Options for [`Client.list_databases`](https://mongo.bloodpkgs.org/reference/client.html#client-list-databases), [`Database.list_collections`](https://mongo.bloodpkgs.org/reference/database.html#database-list-collections) and the methods that return only names.
+
+## CommandOptions
+
+```rust
+pub struct CommandOptions {
+    /// Which server runs the command. `.None` is the primary, whatever the client prefers.
+    pub read_preference: Option<ReadPreference> = .None,
+}
+```
+
+Options for [`Database.run_command`](https://mongo.bloodpkgs.org/reference/database.html#database-run-command).
+
+## CursorCommandOptions
+
+```rust
+pub struct CursorCommandOptions {
+    /// Which server runs the command. `.None` is the primary, whatever the client prefers.
+    pub read_preference: Option<ReadPreference> = .None,
+    /// Documents per round trip after the first one. The command has its own setting for that one.
+    pub batch_size: u32 = 0,
+    /// Goes along with each request for more.
+    pub comment: Option<bson.Value> = .None,
+}
+```
+
+Options for [`Database.run_cursor_command`](https://mongo.bloodpkgs.org/reference/database.html#database-run-cursor-command).
 
 ---
 

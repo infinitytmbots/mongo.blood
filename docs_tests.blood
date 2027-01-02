@@ -88,6 +88,19 @@ fn publish(db: mongo.Database) needs { mongo.Io } fails { mongo.Error } {
     db.collection("books").modify(bson.doc().with("validator", bson.doc().with("title", bson.doc().with(r"$type", "string"))))?
 }
 
+/// What the server is working on for longer than `seconds`.
+fn slow_operations(client: mongo.Client, seconds: i32) -> Vec<bson.Document> needs { mongo.Io } fails { mongo.Error } {
+    let slow = bson.doc().with(r"$match", bson.doc().with("secs_running", bson.doc().with(r"$gt", seconds)))
+    let admin = client.database("admin")
+    admin.aggregate([bson.doc().with(r"$currentOp", bson.doc()), slow])?.all<bson.Document>()?
+}
+
+fn next_anywhere(client: mongo.Client) -> Option<bson.Document> needs { mongo.Io } fails { mongo.Error } {
+    let stream = client.watch([])?
+    defer stream.close()
+    stream.next<bson.Document>(5_000)?
+}
+
 fn charge(payments: mongo.Collection, order: str) -> str needs { mongo.Io } {
     // The order is the `_id`, so a second attempt can't charge twice.
     match (try payments.insert_one(bson.doc().with("_id", order))) {
@@ -153,12 +166,23 @@ priv fn docs_tour(url: str) -> str needs { mongo.Io, std.tasks.Tasks } fails { m
     publish(db)?
     if books.count_documents(bson.doc())? != 1 || views(db)? != [] { return "not published" }
     if (try books.insert_one(bson.doc().with("title", 1i32))) is .Ok(_) { return "no validator" }
+    if !slow_operations(client, 3_600)?.is_empty() { return "something is stuck" }
     let orders = client.collection("blood_mongo_docs", "orders")
     orders.insert_many([bson.doc().with("total", 3i32), bson.doc().with("total", 4i64), bson.doc()])?
     if total_sales(orders)? != 7 { return "wrong sum" }
     if charge(orders, "a") != "charged" || charge(orders, "a") != "already charged" { return "charged twice" }
     client.database("blood_mongo_docs").drop()?
     "fine"
+}
+
+test "a whole cluster can be watched" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let event = bson.doc().with("_id", bson.doc().with("_data", "a1")).with("operationType", "insert")
+        fake.reply("aggregate", .Documents([event.clone()]))
+        assert next_anywhere(fake.client())? == .Some(event)
+    }
 }
 
 test "live: docs examples" {
