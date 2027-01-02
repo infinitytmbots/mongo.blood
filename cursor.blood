@@ -72,6 +72,10 @@ priv fn query(c: Client, move session: Option<view Session>, move call: Call, co
     let database = call.database.clone()
     let comment: Option<bson.Value> = if call.body.get_view("comment") is .Some(text) { .Some(text.to_owned()) } else { .None }
     let Opened { own, from: server, first } = open(c, session, move call)?
+    if collection.is_empty() && first.collection.is_empty() && first.id != 0 {
+        return_session(c, own)
+        fail .Protocol("the reply doesn't name the collection of its cursor")
+    }
     Cursor {
         client: c,
         session,

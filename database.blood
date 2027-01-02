@@ -28,6 +28,10 @@ pub struct ListOptions {
     pub more: bson.Document = bson.Document.new(),
 }
 
+/// True if the filter looks at nothing but names. The server leaves out everything else before it filters, if only
+/// names are wanted.
+priv fn is_by_name(filter: bson.Document) -> bool { for e in filter.entries() { if e.key != "name" { break false } } else { true } }
+
 /// Options for [[Database.run_command]].
 pub struct CommandOptions {
     /// Which server runs the command. `.None` is the primary, whatever the client prefers.
@@ -91,13 +95,12 @@ pub fn Database.list_collections(d: Database, options: ListOptions = ListOptions
 
 /// The names of the database's collections and views.
 pub fn Database.collection_names(d: Database, options: ListOptions = ListOptions {}) -> Vec<str> from {} needs { Io } fails { Error } {
-    // The server leaves out everything but the names before it looks at the filter.
-    let by_name = for e in options.filter.entries() { if e.key != "name" { break false } } else { true }
-    [item.get<str>("name") ?? "" for item in d.listed(options, by_name)?]
+    [item.get<str>("name") ?? "" for item in d.listed(options, is_by_name(options.filter))?]
 }
 
 priv fn Database.listed(d: Database, options: ListOptions, name_only: bool) -> Vec<bson.Document> from {} needs { Io } fails { Error } {
     internal.command.check_database(d.name)?
+    check_transaction_read(d.session)?
     let body = bson.doc().with("listCollections", 1i32).with("cursor", bson.doc())
     if name_only { body.insert("nameOnly", true) }
     set(mut body, "filter", options.filter)

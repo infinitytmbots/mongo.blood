@@ -114,7 +114,7 @@ pub fn Client.list_databases(c: Client, options: ListOptions = ListOptions {}) -
 
 /// The names of all databases the login may see.
 pub fn Client.database_names(c: Client, options: ListOptions = ListOptions {}) -> Vec<str> from {} needs { Io } fails { Error } {
-    [d.get<str>("name") ?? "" for d in c.listed(options, true)?]
+    [d.get<str>("name") ?? "" for d in c.listed(options, is_by_name(options.filter))?]
 }
 
 priv fn Client.listed(c: Client, options: ListOptions, name_only: bool) -> Vec<bson.Document> from {} needs { Io } fails { Error } {

@@ -20,13 +20,17 @@ test "databases and collections are listed with their details, or by name only" 
         assert client.database_names(mongo.ListOptions { filter: app_only.clone(), more: bson.doc().with("authorizedDatabases", true) })? == ["app"]
         assert last(fake).get<bool>("nameOnly")? && last(fake).get<bson.Document>("filter")? == app_only && last(fake).get<bool>("authorizedDatabases")?
 
+        // The server applies `nameOnly` first, so a filter on anything else would find nothing.
+        fake.reply("listDatabases", databases(["app"]))
+        assert client.database_names(mongo.ListOptions { filter: bson.doc().with("empty", false) })? == ["app"]
+        assert !last(fake).contains("nameOnly")
+
         let db = client.database("app")
         let found = bson.doc().with("name", "pets").with("type", "collection").with("options", bson.doc().with("capped", true))
         fake.reply("listCollections", .Documents([found.clone()]))
         assert db.list_collections(mongo.ListOptions { more: noted("audit") })? == [found.clone()]
         assert !last(fake).contains("nameOnly") && last(fake).get<str>("comment")? == "audit"
 
-        // The server applies `nameOnly` first, so a filter on anything else would find nothing.
         for (filter, name_only) in [(bson.doc(), true), (app_only, true), (bson.doc().with("type", "view"), false)] {
             fake.reply("listCollections", .Documents([found.clone()]))
             assert db.collection_names(mongo.ListOptions { filter: filter.clone() })? == ["pets"]
@@ -110,6 +114,14 @@ test "any command that answers with a cursor can be read as one" {
         assert !fake.sent()[0].command.contains("comment")
         fake.reply("dbStats", .Document(bson.doc().with("objects", 1i32)))
         assert (try { db.run_cursor_command(bson.doc().with("dbStats", 1i32))?.all<bson.Document>()? }) is .Err(.Protocol(_))
+        // Without a name there is no way to ask for the rest. If this was all, it doesn't matter.
+        for id in [9i64, 0] {
+            let nameless = bson.doc().with("id", id).with("firstBatch", bson.array([bson.doc().with("name", "a")]))
+            fake.reply("listCollections", .Document(bson.doc().with("cursor", nameless)))
+            let sent = fake.sent().len()
+            let got = try { db.run_cursor_command(bson.doc().with("listCollections", 1i32))?.all<bson.Document>()? }
+            assert (if id == 0 { got is .Ok(_) } else { got is .Err(.Protocol(_)) }) && fake.sent().len() == sent + 1
+        }
     }
 }
 
@@ -158,6 +170,7 @@ test "a transaction refuses options that can't work" {
             failure_of(try { pets.find(bson.doc())?.all<bson.Document>()? }),
             failure_of(try db.run_command(bson.doc().with("find", "pets"))),
             failure_of(try { db.run_cursor_command(bson.doc().with("find", "pets"))?.all<bson.Document>()? }),
+            failure_of(try db.list_collections()),
         ] { assert "$e" == "read preference in a transaction must be primary" }
         // Writes go to the primary anyway.
         pets.insert_one(bson.doc().with("_id", 1i32))?

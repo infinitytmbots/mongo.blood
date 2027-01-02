@@ -324,6 +324,7 @@ test "live: databases and collections can be listed, renamed and modified" {
         let here = mongo.ListOptions { filter: bson.doc().with("name", "blood_mongo_manage") }
         let found = client.list_databases(here)?
         assert found.len() == 1 && !found[0].get<bool>("empty")? && client.database_names(here)? == ["blood_mongo_manage"]
+        assert client.database_names(mongo.ListOptions { filter: bson.doc().with("name", "blood_mongo_manage").with("empty", false) })? == ["blood_mongo_manage"]
         let views = mongo.ListOptions { filter: bson.doc().with("type", "view"), more: bson.doc().with("authorizedCollections", true) }
         assert db.collection_names(views)? == ["dogs"]
         assert db.list_collections(views)?[0].get<bson.Document>("options")?.get<str>("viewOn")? == "pets"
