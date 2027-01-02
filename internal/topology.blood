@@ -388,7 +388,8 @@ pub enum Which {
 }
 
 /// Picks a server that hasn't been tried since `before_ns` and marks it as tried now. The one that
-/// waited longest goes first, so one that never answers can't keep the others from being tried.
+/// waited longest goes first, so one that never answers can't keep the others from being tried. Only a
+/// server in doubt goes before it, and that gets a single second chance.
 pub fn Topology.next_check(mut t: Topology, which: Which, before_ns: u64, now_ns: u64) -> Option<mongo.Address> {
     let pick: Option<u64> = .None
     for i in 0..t.servers.len() {
@@ -397,8 +398,10 @@ pub fn Topology.next_check(mut t: Topology, which: Which, before_ns: u64, now_ns
         if !due || (which is .Known && !known) || (which is .Unknown && known) { continue }
         let sooner = match pick {
             .None => true,
-            .Some(best) => t.servers[i].checked_ns < t.servers[best].checked_ns
-                || (t.servers[i].checked_ns == t.servers[best].checked_ns && !known && t.servers[best].is_known()),
+            .Some(best) => if t.servers[i].doubted != t.servers[best].doubted { t.servers[i].doubted } else {
+                t.servers[i].checked_ns < t.servers[best].checked_ns
+                    || (t.servers[i].checked_ns == t.servers[best].checked_ns && !known && t.servers[best].is_known())
+            },
         }
         if sooner { pick = .Some(i) }
     }
@@ -413,7 +416,6 @@ pub fn Topology.cut_short(mut t: Topology, address: mongo.Address) -> bool {
     let .Some(i) = index_in(t.servers, address) else { return false }
     if !t.servers[i].is_known() || t.servers[i].doubted { return false }
     t.servers[i].doubted = true
-    t.servers[i].checked_ns = std.num.max(std.u64.saturating_sub(t.servers[i].checked_ns, 1), 1)
     true
 }
 
