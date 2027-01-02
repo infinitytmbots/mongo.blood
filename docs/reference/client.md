@@ -88,7 +88,7 @@ Ends the client's sessions and closes its connections. Close cursors and session
 <h2 id="client-start-session">Client.start_session</h2>
 
 ```rust
-pub fn Client.start_session(c: Client) -> Session from { c } needs { std.sys.Clock, std.sys.Random } fails { Error }
+pub fn Client.start_session(c: Client, options: SessionOptions = SessionOptions {}) -> Session from { c } needs { std.sys.Clock, std.sys.Random } fails { Error }
 ```
 
 Starts a session. Fails with `Error.Unsupported` if the servers have none.

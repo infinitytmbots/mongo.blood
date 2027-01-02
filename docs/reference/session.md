@@ -43,7 +43,7 @@ A collection whose operations are part of this session.
 <h2 id="session-begin">Session.begin</h2>
 
 ```rust
-pub fn Session.begin(s: Session) fails { Error }
+pub fn Session.begin(s: Session, options: TransactionOptions = TransactionOptions {}) fails { Error }
 ```
 
 Begins a transaction. It needs a replica set, and ends with [`Session.commit`](session.html#session-commit) or [`Session.abort`](session.html#session-abort).
@@ -79,7 +79,7 @@ Ends the session, aborting a transaction that is still open.
 <h2 id="session-with-transaction">Session.with_transaction</h2>
 
 ```rust
-pub fn Session.with_transaction<T>(s: Session, body: |Session| -> Result<T, Error> from { body } fails E) -> T needs { Io } fails { Error, E }
+pub fn Session.with_transaction<T>(s: Session, options: TransactionOptions = TransactionOptions {}, body: |Session| -> Result<T, Error> from { body } fails E) -> T needs { Io } fails { Error, E }
 ```
 
 Runs `body` in a transaction: commits if it returns `.Ok`, and undoes everything if not.
@@ -95,5 +95,36 @@ let order = session.with_transaction { s => try place_order(s, cart) }?
 ```
 
 A failure raised with `?` directly in the block undoes everything too, but isn't tried again.
+
+Options go before the block: `session.with_transaction(options) { s => .. }`.
+
+<h2 id="transactionoptions">TransactionOptions</h2>
+
+```rust
+pub struct TransactionOptions {
+    /// What the transaction's reads see, such as `snapshot` or `majority`. A collection's own read concern doesn't count.
+    pub read_concern: Option<str> = .None,
+    /// How widely the commit has to be confirmed. The writes before it have no write concern of their own.
+    pub write_concern: Option<WriteConcern> = .None,
+    /// MongoDB reads only from the primary in a transaction, so reads fail with any other mode. Without this
+    /// option they use the primary, also if the client or collection prefers another server.
+    pub read_preference: Option<ReadPreference> = .None,
+    /// How long the server may take for the commit. 0 sets no limit.
+    pub commit_timeout_ms: u64 = 0,
+}
+```
+
+Options of a transaction. What is left out comes from the session's [`SessionOptions`](session.html#sessionoptions), and then from the client.
+
+<h2 id="sessionoptions">SessionOptions</h2>
+
+```rust
+pub struct SessionOptions {
+    /// For the session's transactions, unless one has its own.
+    pub transaction: TransactionOptions = TransactionOptions {},
+}
+```
+
+Options for [`Client.start_session`](client.html#client-start-session).
 
 {% endraw %}

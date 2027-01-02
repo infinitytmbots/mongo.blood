@@ -168,6 +168,7 @@ fn transfer(client: mongo.Client, from: str, to: str, points: i64) needs { mongo
 - Write `try` before the function in the block. With `?` there, a conflict isn't tried again.
 - The block can run several times. Send mails and call other services after it.
 - Don't write a loop around it. It tries again by itself, and repeats a commit that got no answer.
+- Options go before the block: `session.with_transaction(mongo.TransactionOptions { read_concern: .Some("snapshot") }) { s => .. }`. A collection's own read concern, write concern and read preference don't count in a transaction.
 
 ## Tests
 
@@ -225,7 +226,7 @@ mongo.Client
   .list_databases(options: ListOptions = {}) -> Vec<bson.Document> !
   .database_names(options: ListOptions = {}) -> Vec<str> !
   .close() needs { Io }
-  .start_session() -> Session needs { std.sys.Clock, std.sys.Random } fails { Error }
+  .start_session(options: SessionOptions = {}) -> Session needs { std.sys.Clock, std.sys.Random } fails { Error }
   .watch(pipeline: Vec<bson.Document>, options: WatchOptions = {}) -> ChangeStream !
 mongo.Database
   .collection(name: view str) -> Collection
@@ -274,11 +275,11 @@ mongo.Cursor
 mongo.Session
   .database(name: view str) -> Database
   .collection(database: view str, name: view str) -> Collection
-  .begin() fails { Error }
+  .begin(options: TransactionOptions = {}) fails { Error }
   .commit() !
   .abort() needs { Io }
   .close() needs { Io }
-  .with_transaction<T>(body: |Session| -> Result<T, Error> fails E) -> T needs { Io } fails { Error, E }
+  .with_transaction<T>(options: TransactionOptions = {}, body: |Session| -> Result<T, Error> fails E) -> T needs { Io } fails { Error, E }
 mongo.ChangeStream
   .next<T: bson.Decode>(wait_ms: u64) -> Option<T> !
   .resume_token() -> Option<bson.Document>

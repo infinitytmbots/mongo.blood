@@ -381,6 +381,31 @@ fn checkout(client: mongo.Client, isbn: str) needs { mongo.Io } fails { mongo.Er
 
 All attempts share the client's `timeout_ms`, or two minutes by default. If the commit result is uncertain, the driver retries only the commit. Keep emails and other external side effects outside the transaction block because the block can run more than once.
 
+## Options
+
+```rust
+/// Counts both collections at the same moment, and waits at most two seconds for the commit.
+fn stock_and_sales(session: mongo.Session) -> (u64, u64) needs { mongo.Io } fails { mongo.Error } {
+    let options = mongo.TransactionOptions { read_concern: .Some("snapshot"), commit_timeout_ms: 2_000 }
+    session.with_transaction(options) { s => try count_both(s) }?
+}
+
+fn count_both(s: mongo.Session) -> (u64, u64) needs { mongo.Io } fails { mongo.Error } {
+    let books = s.collection("shop", "books")
+    let sales = s.collection("shop", "sales")
+    (books.count_documents(bson.doc())?, sales.count_documents(bson.doc())?)
+}
+```
+
+| `TransactionOptions` | |
+|---|---|
+| `read_concern` | What the reads see. With `snapshot`, all of them see the same moment. |
+| `write_concern` | How widely the commit has to be confirmed. |
+| `commit_timeout_ms` | How long the server may take for the commit. |
+| `read_preference` | MongoDB reads only from the primary in a transaction. Reads fail with any other mode. |
+
+`begin` takes the same options. `client.start_session(mongo.SessionOptions { transaction: options })` sets them for all transactions of a session. What is left out comes from the client. A collection's own read concern, write concern and read preference don't count inside a transaction. If the client or a collection prefers secondaries, its transactions still read from the primary.
+
 ## Manual transactions
 
 Use `begin`, `commit` and `abort` for explicit control. A nested `begin` fails and leaves the outer transaction open. If a commit fails with the label `UnknownTransactionCommitResult`, retry `commit` on the same session before starting other work. Replaying the entire sale could decrement stock twice.
@@ -780,7 +805,7 @@ Ends the client's sessions and closes its connections. Close cursors and session
 ## Client.start_session
 
 ```rust
-pub fn Client.start_session(c: Client) -> Session from { c } needs { std.sys.Clock, std.sys.Random } fails { Error }
+pub fn Client.start_session(c: Client, options: SessionOptions = SessionOptions {}) -> Session from { c } needs { std.sys.Clock, std.sys.Random } fails { Error }
 ```
 
 Starts a session. Fails with `Error.Unsupported` if the servers have none.
@@ -1939,7 +1964,7 @@ A collection whose operations are part of this session.
 ## Session.begin
 
 ```rust
-pub fn Session.begin(s: Session) fails { Error }
+pub fn Session.begin(s: Session, options: TransactionOptions = TransactionOptions {}) fails { Error }
 ```
 
 Begins a transaction. It needs a replica set, and ends with [`Session.commit`](https://mongo.bloodpkgs.org/reference/session.html#session-commit) or [`Session.abort`](https://mongo.bloodpkgs.org/reference/session.html#session-abort).
@@ -1975,7 +2000,7 @@ Ends the session, aborting a transaction that is still open.
 ## Session.with_transaction
 
 ```rust
-pub fn Session.with_transaction<T>(s: Session, body: |Session| -> Result<T, Error> from { body } fails E) -> T needs { Io } fails { Error, E }
+pub fn Session.with_transaction<T>(s: Session, options: TransactionOptions = TransactionOptions {}, body: |Session| -> Result<T, Error> from { body } fails E) -> T needs { Io } fails { Error, E }
 ```
 
 Runs `body` in a transaction: commits if it returns `.Ok`, and undoes everything if not.
@@ -1991,6 +2016,37 @@ let order = session.with_transaction { s => try place_order(s, cart) }?
 ```
 
 A failure raised with `?` directly in the block undoes everything too, but isn't tried again.
+
+Options go before the block: `session.with_transaction(options) { s => .. }`.
+
+## TransactionOptions
+
+```rust
+pub struct TransactionOptions {
+    /// What the transaction's reads see, such as `snapshot` or `majority`. A collection's own read concern doesn't count.
+    pub read_concern: Option<str> = .None,
+    /// How widely the commit has to be confirmed. The writes before it have no write concern of their own.
+    pub write_concern: Option<WriteConcern> = .None,
+    /// MongoDB reads only from the primary in a transaction, so reads fail with any other mode. Without this
+    /// option they use the primary, also if the client or collection prefers another server.
+    pub read_preference: Option<ReadPreference> = .None,
+    /// How long the server may take for the commit. 0 sets no limit.
+    pub commit_timeout_ms: u64 = 0,
+}
+```
+
+Options of a transaction. What is left out comes from the session's [`SessionOptions`](https://mongo.bloodpkgs.org/reference/session.html#sessionoptions), and then from the client.
+
+## SessionOptions
+
+```rust
+pub struct SessionOptions {
+    /// For the session's transactions, unless one has its own.
+    pub transaction: TransactionOptions = TransactionOptions {},
+}
+```
+
+Options for [`Client.start_session`](https://mongo.bloodpkgs.org/reference/client.html#client-start-session).
 
 ---
 

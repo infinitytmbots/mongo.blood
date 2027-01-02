@@ -348,6 +348,38 @@ test "live: databases can be aggregated, and any command can answer with a curso
     }
 }
 
+test "live: a client watches all databases, and transactions take options" {
+    provide { std.sys.Host, tls.Unaudited } {
+        let .Some(client) = move live()? else { return }
+        defer client.close()
+        if !is_replica_set(client)? { return }
+        let log = client.collection(TEST_DB, "options_of_transactions")
+        log.drop()?
+        log.insert_one(bson.doc().with("_id", 0i32))?
+        let stream = client.watch([bson.doc().with(r"$match", bson.doc().with("ns.coll", "options_of_transactions"))])?
+        defer stream.close()
+        let majority = mongo.WriteConcern { w: .Some(.Majority) }
+        let usual = mongo.TransactionOptions { read_concern: .Some("snapshot"), write_concern: .Some(majority), commit_timeout_ms: 5_000 }
+        let session = client.start_session(mongo.SessionOptions { transaction: usual })?
+        defer session.close()
+        session.begin()?
+        let own = session.collection(TEST_DB, "options_of_transactions")
+        assert own.count_documents(bson.doc())? == 1
+        // With `snapshot`, a write from outside that comes later doesn't show.
+        log.insert_one(bson.doc().with("_id", 1i32))?
+        assert own.count_documents(bson.doc())? == 1
+        own.insert_one(bson.doc().with("_id", 2i32))?
+        session.commit()?
+        // A commit can be repeated, with the same options.
+        session.commit()?
+        for id in 1i32..3 {
+            let .Some(event) = stream.next<bson.Document>(10_000)? else { assert false; return }
+            assert event.get<bson.Document>("documentKey")?.get<i32>("_id")? == id && event.get<bson.Document>("ns")?.get<str>("db")? == TEST_DB
+        }
+        log.drop()?
+    }
+}
+
 priv fn total(c: mongo.Collection) -> i64 needs { mongo.Io } fails { mongo.Error, bson.Error } {
     let sum: i64 = 0
     for d in c.find(bson.doc())?.all<bson.Document>()? { sum += d.get<i64>("n")? }

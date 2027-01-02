@@ -95,6 +95,18 @@ fn slow_operations(client: mongo.Client, seconds: i32) -> Vec<bson.Document> nee
     admin.aggregate([bson.doc().with(r"$currentOp", bson.doc()), slow])?.all<bson.Document>()?
 }
 
+/// Counts both collections at the same moment, and waits at most two seconds for the commit.
+fn stock_and_sales(session: mongo.Session) -> (u64, u64) needs { mongo.Io } fails { mongo.Error } {
+    let options = mongo.TransactionOptions { read_concern: .Some("snapshot"), commit_timeout_ms: 2_000 }
+    session.with_transaction(options) { s => try count_both(s) }?
+}
+
+fn count_both(s: mongo.Session) -> (u64, u64) needs { mongo.Io } fails { mongo.Error } {
+    let books = s.collection("blood_mongo_shop", "books")
+    let sales = s.collection("blood_mongo_shop", "sales")
+    (books.count_documents(bson.doc())?, sales.count_documents(bson.doc())?)
+}
+
 fn next_anywhere(client: mongo.Client) -> Option<bson.Document> needs { mongo.Io } fails { mongo.Error } {
     let stream = client.watch([])?
     defer stream.close()
@@ -167,6 +179,11 @@ priv fn docs_tour(url: str) -> str needs { mongo.Io, std.tasks.Tasks } fails { m
     if books.count_documents(bson.doc())? != 1 || views(db)? != [] { return "not published" }
     if (try books.insert_one(bson.doc().with("title", 1i32))) is .Ok(_) { return "no validator" }
     if !slow_operations(client, 3_600)?.is_empty() { return "something is stuck" }
+    if client.database("admin").run_command(bson.doc().with("hello", 1i32))?.contains("setName") {
+        let session = client.start_session()?
+        defer session.close()
+        let _ = stock_and_sales(session)?
+    }
     let orders = client.collection("blood_mongo_docs", "orders")
     orders.insert_many([bson.doc().with("total", 3i32), bson.doc().with("total", 4i64), bson.doc()])?
     if total_sales(orders)? != 7 { return "wrong sum" }

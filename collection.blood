@@ -229,6 +229,7 @@ priv fn split_more(more: bson.Document, kind: WriteKind) -> (bson.Document, bson
 /// A call that reads, with the collection's read preference and read concern.
 priv fn read_call(c: Collection, move body: bson.Document) -> Call from {} needs { std.sys.Clock } fails { Error } {
     internal.command.check_names(c.database, c.name)?
+    check_transaction_read(c.session)?
     let level = c.options.read_concern ?? c.client.config.read_concern
     if !level.is_empty() { body.insert("readConcern", bson.doc().with("level", level)) }
     let need: internal.topology.Need = if in_transaction(c.session) { .Write } else { .Read(c.read_preference()) }

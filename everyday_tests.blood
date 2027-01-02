@@ -1,4 +1,4 @@
-/// Managing databases and collections, on a fake server.
+/// Managing databases and collections, and transaction options, on a fake server.
 namespace mongo.tests
 
 priv fn databases(names: Vec<str>) -> mongo.FakeReply {
@@ -110,5 +110,61 @@ test "any command that answers with a cursor can be read as one" {
         assert !fake.sent()[0].command.contains("comment")
         fake.reply("dbStats", .Document(bson.doc().with("objects", 1i32)))
         assert (try { db.run_cursor_command(bson.doc().with("dbStats", 1i32))?.all<bson.Document>()? }) is .Err(.Protocol(_))
+    }
+}
+
+priv fn level_of(sent: mongo.SentCommand) -> str { part(sent.command, "readConcern").get<str>("level") ?? "" }
+
+test "a transaction takes its options from begin, the session and the client, in that order" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let usual = mongo.TransactionOptions { read_concern: .Some("snapshot"), write_concern: .Some(mongo.WriteConcern { w: .Some(.Majority) }), commit_timeout_ms: 900 }
+        let session = fake.client().start_session(mongo.SessionOptions { transaction: usual })?
+        defer session.close()
+        let pets = session.collection("app", "pets")
+        // A collection's own read concern doesn't count in a transaction.
+        pets.options.read_concern = .Some("local")
+        session.begin()?
+        pets.insert_one(bson.doc().with("_id", 1i32))?
+        session.commit()?
+        session.begin(mongo.TransactionOptions { read_concern: .Some("majority"), write_concern: .Some(mongo.WriteConcern { w: .Some(.Nodes(1)) }) })?
+        pets.insert_one(bson.doc().with("_id", 2i32))?
+        session.commit()?
+        let sent = fake.sent()
+        assert [s.name() for s in sent] == ["insert", "commitTransaction", "insert", "commitTransaction"]
+        assert level_of(sent[0]) == "snapshot" && level_of(sent[2]) == "majority"
+        assert part(sent[1].command, "writeConcern").get<str>("w")? == "majority" && part(sent[3].command, "writeConcern").get<i32>("w")? == 1
+
+        // The options of one transaction don't stay for the next.
+        session.with_transaction(mongo.TransactionOptions { read_concern: .Some("local") }) { s => try hire(s) }?
+        session.with_transaction { s => try hire(s) }?
+        let levels = [level_of(s) for s in fake.sent() if s.name() == "insert" && s.command.contains("readConcern")]
+        assert levels == ["snapshot", "majority", "local", "snapshot"]
+    }
+}
+
+test "a transaction refuses options that can't work" {
+    provide { std.sys.Host, tls.Disabled } {
+        let fake = mongo.Fake.new()?
+        defer fake.close()
+        let session = fake.client().start_session()?
+        defer session.close()
+        let pets = session.collection("app", "pets")
+        assert (try session.begin(mongo.TransactionOptions { write_concern: .Some(mongo.WriteConcern { w: .Some(.Nodes(0)) }) })) is .Err(.Argument(_))
+        session.begin(mongo.TransactionOptions { read_preference: .Some(mongo.ReadPreference { mode: .Secondary }) })?
+        let db = session.database("app")
+        for e in [
+            failure_of(try { pets.find(bson.doc())?.all<bson.Document>()? }),
+            failure_of(try db.run_command(bson.doc().with("find", "pets"))),
+            failure_of(try { db.run_cursor_command(bson.doc().with("find", "pets"))?.all<bson.Document>()? }),
+        ] { assert "$e" == "read preference in a transaction must be primary" }
+        // Writes go to the primary anyway.
+        pets.insert_one(bson.doc().with("_id", 1i32))?
+        session.commit()?
+        session.begin()?
+        let nearest = mongo.CommandOptions { read_preference: .Some(mongo.ReadPreference { mode: .Nearest }) }
+        assert "${failure_of(try db.run_command(bson.doc().with("find", "pets"), nearest))}" == "read preference in a transaction must be primary"
+        assert [s.name() for s in fake.sent()] == ["insert", "commitTransaction"]
     }
 }

@@ -216,7 +216,9 @@ priv fn dress(
     // The server would count the time of all batches together, but `deadline` is for the first one.
     let batches = call.lift && call.need is .Read(_) && !body.contains("singleBatch")
     if time_left(deadline, "preparing a command")? is .Some(left) && !in_transaction(session) && !(call.kind is .Other) && !batches {
-        body.insert("maxTimeMS", (left / MS + 1).to_i64())
+        let most = (left / MS + 1).to_i64()
+        // A commit can have a limit of its own.
+        body.insert("maxTimeMS", std.num.min(most, body.get<i64>("maxTimeMS") ?? most))
     }
     leave_out_unknown(mut body, about.max_wire)
     body

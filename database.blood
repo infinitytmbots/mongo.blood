@@ -47,6 +47,7 @@ pub struct CursorCommandOptions {
 /// The server that a command of the caller's needs.
 priv fn command_need(d: Database, wanted: Option<ReadPreference>) -> internal.topology.Need from {} fails { Error } {
     internal.command.check_database(d.name)?
+    check_transaction_read(d.session, wanted)?
     if in_transaction(d.session) { return .Write }
     if wanted is .Some(p) { return .Read(p.clone()) }
     if d.client.config.direct { .Read(ReadPreference {}) } else { .Write }

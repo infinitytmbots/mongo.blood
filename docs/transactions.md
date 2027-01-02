@@ -32,6 +32,31 @@ fn checkout(client: mongo.Client, isbn: str) needs { mongo.Io } fails { mongo.Er
 
 All attempts share the client's `timeout_ms`, or two minutes by default. If the commit result is uncertain, the driver retries only the commit. Keep emails and other external side effects outside the transaction block because the block can run more than once.
 
+## Options
+
+```rust
+/// Counts both collections at the same moment, and waits at most two seconds for the commit.
+fn stock_and_sales(session: mongo.Session) -> (u64, u64) needs { mongo.Io } fails { mongo.Error } {
+    let options = mongo.TransactionOptions { read_concern: .Some("snapshot"), commit_timeout_ms: 2_000 }
+    session.with_transaction(options) { s => try count_both(s) }?
+}
+
+fn count_both(s: mongo.Session) -> (u64, u64) needs { mongo.Io } fails { mongo.Error } {
+    let books = s.collection("shop", "books")
+    let sales = s.collection("shop", "sales")
+    (books.count_documents(bson.doc())?, sales.count_documents(bson.doc())?)
+}
+```
+
+| `TransactionOptions` | |
+|---|---|
+| `read_concern` | What the reads see. With `snapshot`, all of them see the same moment. |
+| `write_concern` | How widely the commit has to be confirmed. |
+| `commit_timeout_ms` | How long the server may take for the commit. |
+| `read_preference` | MongoDB reads only from the primary in a transaction. Reads fail with any other mode. |
+
+`begin` takes the same options. `client.start_session(mongo.SessionOptions { transaction: options })` sets them for all transactions of a session. What is left out comes from the client. A collection's own read concern, write concern and read preference don't count inside a transaction. If the client or a collection prefers secondaries, its transactions still read from the primary.
+
 ## Manual transactions
 
 Use `begin`, `commit` and `abort` for explicit control. A nested `begin` fails and leaves the outer transaction open. If a commit fails with the label `UnknownTransactionCommitResult`, retry `commit` on the same session before starting other work. Replaying the entire sale could decrement stock twice.

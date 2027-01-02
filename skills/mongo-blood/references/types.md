@@ -293,6 +293,23 @@ pub struct ServerError {
     pub labels: Vec<str> = [],
 }
 
+pub struct SessionOptions {
+    /// For the session's transactions, unless one has its own.
+    pub transaction: TransactionOptions = TransactionOptions {},
+}
+
+pub struct TransactionOptions {
+    /// What the transaction's reads see, such as `snapshot` or `majority`. A collection's own read concern doesn't count.
+    pub read_concern: Option<str> = .None,
+    /// How widely the commit has to be confirmed. The writes before it have no write concern of their own.
+    pub write_concern: Option<WriteConcern> = .None,
+    /// MongoDB reads only from the primary in a transaction, so reads fail with any other mode. Without this
+    /// option they use the primary, also if the client or collection prefers another server.
+    pub read_preference: Option<ReadPreference> = .None,
+    /// How long the server may take for the commit. 0 sets no limit.
+    pub commit_timeout_ms: u64 = 0,
+}
+
 pub struct UpdateOptions {
     /// Insert a document if none matches.
     pub upsert: bool = false,
