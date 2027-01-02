@@ -120,3 +120,29 @@ test "a reply that names a million members costs no more than one that names a h
     seen(mut t, "a", hello_primary(["a:27017"].to_vec()).with("passives", ["h$i:1" for i in 0u64..100_000]))
     assert t.servers().len() <= 100
 }
+
+test "a check that had too little time puts a server in doubt once, and asks it first the next time" {
+    let t = mongo.internal.topology.Topology.new(config("mongodb://a")?)
+    seen(mut t, "a", hello_primary(["a:27017", "b:27017"]))
+    seen(mut t, "b", hello_secondary(["a:27017", "b:27017"]))
+    assert [t.next_check(.Known, 1000, 1000), t.next_check(.Known, 1000, 1000)] == [.Some(at("a")), .Some(at("b"))]
+    assert t.cut_short(at("b"))
+    assert t.generation(at("b")) == 0 && t.servers()[1].kind == .Secondary
+    assert t.next_check(.Known, 2000, 2000) == .Some(at("b"))
+    // Silent again, so it isn't just the others that were slow.
+    assert !t.cut_short(at("b"))
+    // An answer clears the doubt.
+    seen(mut t, "b", hello_secondary(["a:27017", "b:27017"]))
+    assert t.cut_short(at("b"))
+    // There is nothing to doubt about a server that is unknown anyway.
+    t.on_unreachable(at("b"), "gone")
+    assert !t.cut_short(at("b")) && !t.cut_short(at("nowhere"))
+}
+
+namespace mongo
+
+test "a server in doubt is asked again after a second, and not after a whole heartbeat" {
+    let now = 100_000 * MS
+    assert now - look_again(now, 10_000) == 9_000 * MS
+    assert look_again(now, 500) == now && look_again(now, 1_000_000) == 1
+}

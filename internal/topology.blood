@@ -66,6 +66,8 @@ pub struct Server {
     pub error: str = "",
     /// When the client last tried to reach it, on the monotonic clock. 0 means never.
     pub checked_ns: u64 = 0,
+    /// It didn't answer the last check, but that had little time.
+    pub doubted: bool = false,
     /// Counts how often the pool was cleared. Older connections must not be reused.
     pub generation: u64 = 0,
 }
@@ -398,6 +400,16 @@ pub fn Topology.next_check(mut t: Topology, which: Which, before_ns: u64, now_ns
     let .Some(i) = pick else { return .None }
     t.servers[i].checked_ns = std.num.max(now_ns, 1)
     .Some(t.servers[i].address.clone())
+}
+
+/// Notes that a server didn't answer a check that had less time than it should. Returns true if that
+/// says nothing yet: the server goes first in the next round, and counts as gone if it is silent again.
+pub fn Topology.cut_short(mut t: Topology, address: mongo.Address) -> bool {
+    let .Some(i) = index_in(t.servers, address) else { return false }
+    if !t.servers[i].is_known() || t.servers[i].doubted { return false }
+    t.servers[i].doubted = true
+    t.servers[i].checked_ns = std.num.max(std.u64.saturating_sub(t.servers[i].checked_ns, 1), 1)
+    true
 }
 
 /// Marks a server that couldn't be reached while looking at the servers.

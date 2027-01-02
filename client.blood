@@ -44,6 +44,8 @@ priv const RETRY_CHECK_NS: u64 = 500 * MS
 priv const UNREACHABLE_REST_NS: u64 = 30_000 * MS
 /// How long an operation may be held up to look at the servers again.
 priv const REFRESH_LIMIT_MS: u64 = 1_000
+/// How long a server is in doubt before it is asked again.
+priv const DOUBT_NS: u64 = 1_000 * MS
 /// Idle connections older than this are checked before use, because servers and firewalls close them.
 priv const TRUST_IDLE_NS: u64 = 1_000 * MS
 priv const NO_POOL_LIMIT: u64 = 0x1_0000_0000
@@ -318,10 +320,21 @@ priv fn refresh_servers(c: Client, now: u64, limit: u64) needs { std.sys.Net, st
     if std.sys.Clock.now() < deadline && next_check(c, .Unknown, since(UNREACHABLE_REST_NS, now), now) is .Some(address) { look_at(c, address, deadline) ?? () }
 }
 
+/// When the servers were last looked at, as far as the heartbeat is concerned: a server in doubt isn't
+/// left for a whole one, but asked again after `DOUBT_NS`.
+priv fn look_again(now: u64, heartbeat_ms: u64) -> u64 {
+    let early = std.u64.saturating_sub(std.u64.saturating_mul(heartbeat_ms, MS), DOUBT_NS)
+    std.num.max(since(early, now), 1)
+}
+
 /// Says hello to one server and takes in the answer, or marks it unreachable. A server whose
-/// connections are all busy is left alone: it is plainly there.
+/// connections are all busy is left alone: it is plainly there. So is one that had too little time.
 priv fn look_at(c: Client, address: Address, deadline: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    // An operation only waits a moment for news, and the servers before this one may have used that up.
+    // So this can be much less than a slow server is allowed to take.
+    let allowed = std.u64.saturating_mul(c.config.connect_timeout_ms, MS)
+    let hurried = allowed == 0 || since(std.sys.Clock.now(), deadline) < allowed / 10 * 9
     let news: Result<internal.topology.Server, Error> = try {
         let .Some(lease) = check_out(c, address, false, deadline)? else { return }
         let asked: Result<(), Error> = if lease.fresh { .Ok(()) } else { try { let _ = conn_hello(mut lease.conn, c.config, deadline)?; .Ok(()) } catch { e => .Err(e) } }
@@ -339,6 +352,14 @@ priv fn look_at(c: Client, address: Address, deadline: u64)
             std.sync.Shared.with_mutex(c.state) { mut s => if s.looked_ns == 0 { s.looked_ns = now } }
         },
         .Err(e) => {
+            if hurried && e is .Timeout { .. } {
+                let spared = std.sync.Shared.with_mutex(c.state) { mut s =>
+                    let doubted = s.topology.cut_short(address)
+                    if doubted { s.looked_ns = look_again(now, c.config.heartbeat_ms) }
+                    doubted
+                }
+                if spared { fail e }
+            }
             let why = match e {
                 .Network { reason, .. } | .Tls { reason, .. } => reason.clone(),
                 other => "$other",
